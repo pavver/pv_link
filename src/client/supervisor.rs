@@ -184,6 +184,10 @@ impl Supervisor {
     }
 
     fn on_network(&mut self, hint: NetworkHint) {
+        // Platforms repeat the same network often (signal changes); only a real change acts.
+        if self.hint.as_ref() == Some(&hint) {
+            return;
+        }
         self.hint = Some(hint.clone());
         match self.mode {
             Mode::Terminal(_) => {}

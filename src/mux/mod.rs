@@ -6,9 +6,15 @@
 //! `Stream` and `Bulk` chunks are also limited by a flow control window: at most
 //! `window` payload bytes may be unacknowledged by the peer (`WindowUpdate`),
 //! so socket buffers never hold more low priority data than that.
+//! The window adapts to the measured queuing delay ([`delay`]) and never exceeds
+//! the configured one.
+
+mod delay;
 
 use crate::error::TransportError;
 use crate::frame::{ChunkHeader, ChunkKind, Priority, chunk_count, encode_chunk};
+use crate::runtime::Instant;
+use delay::DelayWindow;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::pin::pin;
@@ -33,6 +39,8 @@ struct State {
     credits: [usize; Priority::COUNT],
     /// Flow controlled payload bytes sent but not yet acknowledged by the peer.
     in_flight: usize,
+    /// Current flow window (adapts to the queuing delay).
+    flow: DelayWindow,
     /// Flow controlled payload bytes received and not yet acknowledged to the peer.
     pending_ack: u64,
     /// No new data messages are accepted; queued data is still flushed.
@@ -53,7 +61,7 @@ pub(crate) struct Mux {
     chunk_size: usize,
     capacity: usize,
     max_message_size: usize,
-    /// Flow control window in bytes; 0 disables it.
+    /// Configured (maximum) flow control window in bytes; 0 disables flow control.
     window: usize,
 }
 
@@ -71,6 +79,7 @@ impl Mux {
                 used: [0; Priority::COUNT],
                 credits: weights(),
                 in_flight: 0,
+                flow: DelayWindow::new(window, chunk_size),
                 pending_ack: 0,
                 closing: false,
                 closed: false,
@@ -216,6 +225,10 @@ impl Mux {
                     "window update exceeds bytes in flight".into(),
                 ));
             }
+            if self.window != 0 {
+                let in_flight = state.in_flight;
+                state.flow.on_ack(len, in_flight, Instant::now());
+            }
             state.in_flight -= len;
         }
         self.writer_wake.notify_one();
@@ -257,6 +270,9 @@ impl Mux {
             }
             if Priority::ALL[level].is_flow_controlled() {
                 state.in_flight += sent;
+                if self.window != 0 {
+                    state.flow.on_sent(sent, Instant::now());
+                }
             }
             state.used[level] = state.used[level].saturating_sub(1);
             chunk
@@ -279,7 +295,7 @@ impl Mux {
         } else {
             remaining.min(self.chunk_size)
         };
-        state.in_flight + next <= self.window
+        state.in_flight + next <= state.flow.window()
     }
 
     fn pick_level(&self, state: &mut State) -> Option<usize> {
@@ -332,6 +348,7 @@ impl Mux {
             }
             state.used = [0; Priority::COUNT];
             state.in_flight = 0;
+            state.flow.clear_in_flight();
             state.pending_ack = 0;
         }
         self.writer_wake.notify_one();
