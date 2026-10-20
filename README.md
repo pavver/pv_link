@@ -1,50 +1,81 @@
-# Транспортний рівень NotifiApp Transport
+# NotifiApp Transport
 
-Спільна бібліотека транспортного рівня для сервісів екосистеми NotifiApp.
-Вона надає уніфіковані механізми комунікації між клієнтами та серверами.
+Транспортний рівень екосистеми NotifiApp.
+Він переносить байти між клієнтом і сервером і нічого не знає про типи протоколу.
+Специфікація — [docs/refactor/TRANSPORT_V2_SPEC.md](../docs/refactor/TRANSPORT_V2_SPEC.md).
 
-## Основні можливості
+## Можливості
 
-- **WebSocket транспорт**:
-  Використовує WebSocket як основний протокол швидкого двостороннього зв'язку.
-  Дані серіалізуються за допомогою ефективного бінарного формату `postcard`.
-- **Шифрування Noise XX**:
-  Забезпечує надійне наскрізне шифрування за допомогою криптографічного протоколу Noise XX.
-  Вбудований захист від перехоплення та підміни трафіку.
-- **WFQ планувальник (Weighted Fair Queueing)**:
-  Дозволяє пріоритезувати критичні повідомлення над фоновим трафіком.
-  Забезпечує швидку доставку важливих нотифікацій навіть при завантаженому каналі.
-- **Автоматичне перепідключення**:
-  Автоматичне відновлення з'єднання у разі обриву з використанням експоненціального бекоффу.
-- **Контроль стану з'єднання**:
-  Вбудований механізм пінгування (Heartbeat) для виявлення "мертвих" сесій.
-- **Резервний HTTP+SSE транспорт**:
-  Підтримка класичних HTTP JSON запитів та SSE (Server-Sent Events) підписок для сумісності та спрощеного відлагодження.
-  HTTP-клієнт також повністю підтримує механізм маршрутизації (Fallback) завдяки динамічній зміні кінцевих точок.
+- WebSocket: нативний `tokio-tungstenite` і браузерний `gloo-net` (`wasm32-unknown-unknown`).
+- Noise XX (`Noise_XX_25519_ChaChaPoly_BLAKE2b`) з постійним ключем пристрою на кожен профіль сервера.
+- Закріплення ключа сервера (TOFU) і відбиток ключа для показу людині.
+- Автентифікація: відомий ключ пристрою — без пароля; невідомий — логін і пароль один раз.
+- Шматки по 16 КіБ з 8-байтним заголовком; збирання з чергуванням шматків різних повідомлень.
+- WFQ на рівні шматків (8 / 4 / 2 / 1), керувальні кадри поза чергою.
+- Обмежені черги зі зворотним тиском замість мовчазного відкидання.
+- Окремі задачі читання і запису; heartbeat з вимірюванням RTT.
+- Потокові відповіді та скасування запитів (`Cancel`).
+- Профіль сервера з кількома адресами, пріоритет локальної мережі, підказки мережі від застосунку.
+- Перемикання адрес без розриву (нове з'єднання → перенесення запитів → закриття старого).
 
-## Структура файлів
+## Фічі
 
-- [src/lib.rs](src/lib.rs):
-  Точка входу, визначення публічного API та реекспорт ключових компонентів.
-- [src/transport.rs](src/transport.rs):
-  Трейт `Transport`, що уніфікує інтерфейс для відправки повідомлень, обробки подій та керування кінцевими точками (`set_endpoint`).
-- [src/auth.rs](src/auth.rs):
-  Визначає трейт [AuthHandler](src/auth.rs) для кастомної аутентифікації користувачів.
-- [src/crypto.rs](src/crypto.rs):
-  Криптографічний шар на базі `snow` для Noise handshakes та шифрування кадрів.
-- [src/error.rs](src/error.rs):
-  Перерахування помилок [TransportError](src/error.rs) на базі `thiserror`.
-- [src/frame.rs](src/frame.rs):
-  Рівень фреймінгу, заголовок кадру та підтримувані типу кадрів [FrameKind](src/frame.rs).
-- [src/scheduler.rs](src/scheduler.rs):
-  Планувальник повідомлень Weighted Fair Queueing з підтримкою пріоритетів [MessagePriority](src/scheduler.rs).
-- [src/state.rs](src/state.rs):
-  Перерахування станів з'єднання [ConnectionState](src/state.rs).
-- [src/ws/](src/ws/):
-  Компоненти WebSocket клієнта та сервера.
-  - [ws/client/connection_loop.rs](src/ws/client/connection_loop.rs):
-    Головний асинхронний цикл обробки клієнтського з'єднання, перепідключення та пінгу.
-  - [ws/server/mod.rs](src/ws/server/mod.rs):
-    Управління вхідними з'єднаннями та сесіями на стороні сервера.
-- [src/http/](src/http/):
-  HTTP клієнт та SSE емітер для серверів Axum.
+| Фіча | За замовчуванням | Призначення |
+|---|---|---|
+| `ws` | так | WebSocket-клієнт; вмикає `crypto` |
+| `crypto` | так | Noise XX, ключі, відбитки, сховища ключів |
+| `server` | ні | Серверна частина (`accept`), лише нативно |
+| `insecure-plain` | ні | Канал без шифрування, лише для тестів |
+
+## Використання
+
+Клієнт:
+
+```rust,ignore
+let config = ClientConfig::new("NOTIFI_APP", PROTOCOL_VERSION)?;
+let client = TransportClient::new(config, Arc::new(MyAuth), Arc::new(FileKeyStore::new(dir)));
+client.set_profile(profile)?;
+client.network_changed(NetworkHint::Wifi { ssid: Some("Home".into()) });
+
+let mut events = client.connection_events();
+let response = client.request(bytes, Priority::Normal).await?;
+```
+
+Сервер:
+
+```rust,ignore
+let config = Arc::new(ServerConfig::new("NOTIFI_APP", PROTOCOL_VERSION, server_keypair)?);
+let mut conn = notifiapp_transport::accept(ws, config, auth).await?;
+while let Some(msg) = conn.incoming.recv().await {
+    if let Incoming::Request { id, payload, .. } = msg {
+        conn.handle.respond(id, process(payload).await).await?;
+    }
+}
+```
+
+## Обмеження
+
+- WFQ діє до запису в сокет; дані в буфері відправки ядра йдуть першими.
+- На сервері варто обмежити `SO_SNDBUF` прийнятих сокетів (~64 КіБ) або виставити `TCP_NOTSENT_LOWAT`, щоб великі `Bulk`-потоки не затримували звичайні запити.
+
+## Структура
+
+- [src/lib.rs](src/lib.rs) — публічне API та реекспорти.
+- [src/runtime.rs](src/runtime.rs) — `spawn` / `sleep` / `timeout` / `Instant` для native і WASM.
+- [src/error.rs](src/error.rs) — `TransportError`.
+- [src/auth.rs](src/auth.rs) — трейти `ClientAuth` / `ServerAuth`, `AuthDecision`.
+- [src/frame/](src/frame/) — заголовок шматка, розбиття і збирання повідомлень, коди `Error` / `Close`.
+- [src/crypto/](src/crypto/) — Noise XX, `Keypair`, `PublicKey`, `fingerprint`, `KeyStore`.
+- [src/mux/](src/mux/) — WFQ над шматками, обмежені черги, керувальні кадри.
+- [src/link/](src/link/) — WebSocket native / wasm за спільним трейтом `Link`.
+- [src/connection/](src/connection/) — встановлене з'єднання: читання, запис, heartbeat, RTT.
+- [src/client/](src/client/) — `TransportClient`, профіль, вибір адреси, перемикання, стан.
+- [src/server/](src/server/) — `accept`, `ServerConnection`, `ConnectionHandle`.
+
+## Перевірка
+
+```sh
+cargo test --features server
+cargo clippy --all-targets --features server,insecure-plain -- -D warnings
+cargo build --target wasm32-unknown-unknown --no-default-features --features ws,crypto
+```

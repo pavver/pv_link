@@ -1,4 +1,4 @@
-use notifiapp_transport::ws::{
+use notifiapp_transport::client::{
     BackoffStrategy, ConstantBackoff, ExponentialBackoff, LinearBackoff,
 };
 use std::time::Duration;

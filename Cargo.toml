@@ -1,8 +1,8 @@
 [package]
 name = "notifiapp-transport"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "Shared transport layer for notifiapp services: WS+postcard (primary) and HTTP+JSON+SSE (optional fallback)"
+description = "Shared transport layer for notifiapp services: WebSocket + Noise XX + chunked WFQ framing"
 license = "MIT"
 repository = "https://github.com/pavvers1/notifiapp-transport"
 
@@ -11,58 +11,50 @@ repository = "https://github.com/pavvers1/notifiapp-transport"
 # ---------------------------------------------------------------------------
 [features]
 default = ["ws", "crypto"]
-# WebSocket transport (primary, always recommended)
-ws = ["dep:tokio-tungstenite", "dep:futures-util", "dep:gloo-net"]
-# Noise XX encryption for WS (mandatory by default, can be disabled in pure-TLS setups)
-crypto = ["dep:snow"]
-# HTTP+JSON+SSE transport (optional debug/fallback)
-http = ["dep:reqwest", "dep:serde_json", "dep:axum", "dep:tower-http", "dep:tokio-stream"]
+# Noise XX, device / server keys, fingerprints and key stores.
+crypto = ["dep:snow", "dep:blake2", "dep:zeroize"]
+# WebSocket client (native and wasm32). Device keys are mandatory, so `ws` implies `crypto`.
+ws = ["crypto", "dep:futures-util", "dep:tokio-tungstenite", "dep:gloo-net"]
+# Server side (native only).
+server = ["ws"]
+# Unencrypted channel for tests only. Never enable in production builds.
+insecure-plain = ["ws"]
 
 # ---------------------------------------------------------------------------
 # Dependencies
 # ---------------------------------------------------------------------------
 [dependencies]
-# Async runtime
-tokio-util = { version = "0.7.19", features = ["io"] }
-
-# Serialization
+tokio-util = "0.7.19"
 serde = { version = "1.0.229", features = ["derive"] }
-postcard = { version = "1.1.3", features = ["use-std"] }
-bytes = "1.12.1"
-
-# Utilities
-uuid = { version = "1.24.0", features = ["v4", "serde"] }
-dashmap = "6.2.1"
 parking_lot = "0.12.5"
 thiserror = "2.0.19"
 tracing = "0.1.44"
 async-trait = "0.1.91"
 url = "2.5.8"
 
-# WS transport (feature = "ws")
 futures-util = { version = "0.3.33", features = ["sink"], optional = true }
 
-
-# Noise crypto (feature = "crypto")
 snow = { version = "0.10.0", optional = true }
-
-# HTTP+SSE transport (feature = "http")
-reqwest = { version = "0.13.4", features = ["json", "stream"], optional = true }
-serde_json = { version = "1.0.151", optional = true }
-axum = { version = "0.8.9", features = ["json", "ws"], optional = true }
-tower-http = { version = "0.7.0", features = ["cors"], optional = true }
-tokio-stream = { version = "0.1.19", features = ["sync"], optional = true }
+blake2 = { version = "0.10.6", optional = true }
+zeroize = { version = "1.9.0", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-tokio = { version = "1.53.1", features = ["sync", "macros", "time", "rt", "io-util"] }
+tokio = { version = "1.53.1", features = ["sync", "macros", "time", "rt"] }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-native-roots"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-tokio = { version = "1.53.1", features = ["sync", "macros", "time"] }
-uuid = { version = "1.24.0", features = ["js"] }
+tokio = { version = "1.53.1", features = ["sync", "macros"] }
 ring = { version = "0.17", features = ["wasm32_unknown_unknown_js"] }
 getrandom = { version = "0.3", features = ["wasm_js"] }
 gloo-net = { version = "0.7.0", features = ["websocket"], optional = true }
 wasm-bindgen-futures = "0.4.42"
 gloo-timers = { version = "0.3.0", features = ["futures"] }
 web-time = "1.1.0"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio = { version = "1.53.1", features = ["full", "test-util"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[[test]]
+name = "integration"
+required-features = ["server"]

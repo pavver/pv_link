@@ -1,112 +1,73 @@
 use thiserror::Error;
 
 /// Top-level error type for all transport operations.
-#[derive(Debug, Error, Clone)]
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum TransportError {
-    // --- Connection errors ---
-    #[error("connection failed: {0}")]
-    ConnectionFailed(String),
-
-    #[error("connection closed")]
-    ConnectionClosed,
-
-    #[error("endpoint list is empty")]
-    NoEndpoints,
-
+    /// The endpoint URL cannot be parsed or uses an unsupported scheme.
     #[error("invalid endpoint URL: {0}")]
     InvalidUrl(String),
 
-    // --- Crypto / Noise errors ---
-    #[cfg(feature = "crypto")]
-    #[error("noise handshake failed: {0}")]
-    NoiseHandshakeFailed(String),
+    /// The configuration is invalid (protocol name, limits, keys).
+    #[error("invalid configuration: {0}")]
+    InvalidConfig(String),
 
-    #[cfg(feature = "crypto")]
-    #[error("noise encryption failed: {0}")]
-    NoiseEncryptFailed(String),
+    /// The link could not be opened (DNS, TCP, TLS, WebSocket upgrade, timeout).
+    #[error("connection failed: {0}")]
+    ConnectionFailed(String),
 
-    #[cfg(feature = "crypto")]
-    #[error("noise decryption failed: {0}")]
-    NoiseDecryptFailed(String),
+    /// An established connection was closed or died.
+    #[error("connection lost")]
+    ConnectionLost,
 
-    // --- Auth errors ---
-    #[error("authentication failed: unauthorized")]
-    Unauthorized,
+    /// Version exchange or Noise handshake failed.
+    #[error("handshake failed: {0}")]
+    HandshakeFailed(String),
 
-    #[error("authentication timed out")]
-    AuthTimeout,
-
-    #[error("session expired")]
-    SessionExpired,
-
-    // --- Protocol errors ---
+    /// The server speaks a different protocol version.
     #[error("version mismatch: client={client}, server={server}")]
     VersionMismatch { client: String, server: String },
 
-    #[error("protocol handshake failed")]
-    ProtocolHandshakeFailed,
+    /// The server presented a key different from the pinned one (fingerprints).
+    #[error("server key mismatch: expected={expected}, actual={actual}")]
+    ServerKeyMismatch { expected: String, actual: String },
 
-    #[error("payload exceeds maximum size of {max} bytes")]
-    PayloadTooLarge { max: usize },
+    /// Authentication was rejected or credentials are missing.
+    #[error("unauthorized")]
+    Unauthorized,
 
-    #[error("frame encoding failed: {0}")]
-    EncodeError(String),
-
-    #[error("frame decoding failed: {0}")]
-    DecodeError(String),
-
-    // --- Request/response errors ---
+    /// No response within the request timeout.
     #[error("request timed out")]
     RequestTimeout,
 
-    #[error("internal channel error")]
-    ChannelError,
+    /// The request was cancelled by the peer or locally.
+    #[error("request cancelled")]
+    Cancelled,
 
-    #[error("buffer is full, cannot enqueue frame")]
+    /// A logical message exceeds `max_message_size`.
+    #[error("message exceeds maximum size of {max} bytes")]
+    MessageTooLarge { max: usize },
+
+    /// A non-blocking send found the queue full.
+    #[error("send queue is full")]
     BufferFull,
 
-    // --- HTTP/SSE errors (feature = "http") ---
-    #[cfg(feature = "http")]
-    #[error("http error: {0}")]
-    HttpError(String),
+    /// No endpoint is reachable and the offline grace period has elapsed.
+    #[error("offline")]
+    Offline,
 
-    #[cfg(feature = "http")]
-    #[error("sse stream closed")]
-    SseStreamClosed,
-}
+    /// The client or connection was shut down locally.
+    #[error("transport shut down")]
+    Shutdown,
 
-impl From<postcard::Error> for TransportError {
-    fn from(e: postcard::Error) -> Self {
-        Self::DecodeError(e.to_string())
-    }
-}
+    /// Device key storage failed.
+    #[error("key store error: {0}")]
+    KeyStore(String),
 
-/// Cryptographic error type for Noise protocol implementation.
-#[cfg(feature = "crypto")]
-#[derive(Debug, Error, Clone)]
-pub enum CryptoError {
-    #[error("noise pattern parse error: {0}")]
-    PatternParse(String),
-    #[error("noise handshake failed: {0}")]
-    HandshakeFailed(String),
-    #[error("noise encryption failed: {0}")]
-    EncryptFailed(String),
-    #[error("noise decryption failed: {0}")]
-    DecryptFailed(String),
-    #[error("invalid noise state")]
-    InvalidState,
-    #[error("unexpected key length")]
-    InvalidKeyLength,
-}
+    /// The peer violated the wire format.
+    #[error("protocol violation: {0}")]
+    Protocol(String),
 
-#[cfg(feature = "crypto")]
-impl From<CryptoError> for TransportError {
-    fn from(e: CryptoError) -> Self {
-        match e {
-            CryptoError::HandshakeFailed(s) => Self::NoiseHandshakeFailed(s),
-            CryptoError::EncryptFailed(s) => Self::NoiseEncryptFailed(s),
-            CryptoError::DecryptFailed(s) => Self::NoiseDecryptFailed(s),
-            other => Self::ConnectionFailed(other.to_string()),
-        }
-    }
+    /// A response stream was terminated by the server with an error payload.
+    #[error("stream ended with remote error ({} bytes)", .0.len())]
+    Remote(Vec<u8>),
 }

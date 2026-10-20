@@ -1,4 +1,4 @@
-use std::time::Duration;
+use crate::runtime::Duration;
 
 /// Trait defining a strategy for calculating reconnection delay.
 pub trait BackoffStrategy: Send + Sync + 'static {
