@@ -99,6 +99,7 @@ struct ServerOpts {
     heartbeat_timeout: Option<Duration>,
     protocol_version: &'static str,
     ignore_incoming: bool,
+    flow_window: Option<usize>,
 }
 
 impl Default for ServerOpts {
@@ -110,6 +111,7 @@ impl Default for ServerOpts {
             heartbeat_timeout: None,
             protocol_version: "1",
             ignore_incoming: false,
+            flow_window: None,
         }
     }
 }
@@ -141,8 +143,6 @@ async fn start_server_internal(
     let bind: SocketAddr = bind_addr.parse()?;
     let socket = tokio::net::TcpSocket::new_v4()?;
     socket.set_reuseaddr(true)?;
-    // Keep kernel send buffers small so WFQ ordering is not hidden behind queued bulk bytes.
-    socket.set_send_buffer_size(64 * 1024)?;
     socket.bind(bind)?;
     let listener = socket.listen(128)?;
     let addr = listener.local_addr()?;
@@ -156,6 +156,9 @@ async fn start_server_internal(
     let mut config = ServerConfig::new("TEST", opts.protocol_version, keypair.clone())?;
     if let Some(ic) = opts.incoming_capacity {
         config.incoming_capacity = ic;
+    }
+    if let Some(fw) = opts.flow_window {
+        config.flow_window = fw;
     }
     if let Some(hi) = opts.heartbeat_interval {
         config.heartbeat_interval = hi;
@@ -633,8 +636,8 @@ async fn bulk_stream_does_not_block_normal() -> Result<(), Box<dyn std::error::E
 
     tokio::time::timeout(Duration::from_secs(5), first_rx).await??;
 
-    // Debug-mode crypto makes the client reader the bottleneck: bulk bytes queued in the
-    // kernel receive buffer delay the response. Release builds must meet the strict limit.
+    // The flow window bounds the bulk bytes ahead of a response, but unoptimized crypto
+    // drains them slowly in debug builds. Release builds must meet the strict limit.
     let limit = if cfg!(debug_assertions) {
         Duration::from_millis(1000)
     } else {
@@ -663,6 +666,40 @@ async fn bulk_stream_does_not_block_normal() -> Result<(), Box<dyn std::error::E
     let count = tokio::time::timeout(Duration::from_secs(10), stream_task).await???;
     assert_eq!(count, 20);
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiny_flow_window_still_completes_stream()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // A 1-byte window allows one chunk in flight at a time: every chunk waits for its ack.
+    let server = start_server(ServerOpts {
+        flow_window: Some(1),
+        ..Default::default()
+    })
+    .await?;
+
+    let config = default_client_config()?;
+    let client_auth = Arc::new(TestClientAuth::new(None));
+    let key_store = Arc::new(MemoryKeyStore::new());
+    let client = TransportClient::new(config, client_auth, key_store);
+
+    let mut state_rx = client.state();
+    let profile = make_profile("prof15", server.addr, Some(server.key));
+    client.set_profile(profile)?;
+    wait_state(&mut state_rx, |s| s.is_online()).await?;
+
+    let mut stream = client.request_stream(b"stream:2".to_vec(), Priority::Stream);
+    let mut count = 0;
+    while let Some(item) = tokio::time::timeout(Duration::from_secs(10), stream.next()).await? {
+        assert_eq!(item?.len(), 1 << 20);
+        count += 1;
+    }
+    assert_eq!(count, 2);
+
+    // Normal traffic is not flow controlled and keeps working.
+    let resp = client.request(b"echo".to_vec(), Priority::Normal).await?;
+    assert_eq!(resp, b"echo");
     Ok(())
 }
 

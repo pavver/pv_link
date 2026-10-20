@@ -20,6 +20,9 @@ pub const DEFAULT_CHUNK_SIZE: usize = 16 * 1024;
 /// Default maximum size of one logical message.
 pub const DEFAULT_MAX_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
 
+/// Default flow control window for `Stream` / `Bulk` data.
+pub const DEFAULT_FLOW_WINDOW: usize = 512 * 1024;
+
 /// Default limit of simultaneously incomplete messages per connection.
 pub const DEFAULT_MAX_PARTIAL_MESSAGES: usize = 64;
 

@@ -38,6 +38,7 @@ pub(crate) struct ConnectionLimits {
     pub max_partial_messages: usize,
     pub queue_capacity: usize,
     pub incoming_capacity: usize,
+    pub flow_window: usize,
     pub heartbeat_interval: Duration,
     pub heartbeat_timeout: Duration,
 }

@@ -69,6 +69,7 @@ impl Core {
                 limits.chunk_size,
                 limits.queue_capacity,
                 limits.max_message_size,
+                limits.flow_window,
             ),
             closed: CancellationToken::new(),
             close_info: Mutex::new(None),
@@ -321,20 +322,35 @@ fn handle_chunk(
         ChunkKind::Auth => Err(TransportError::Protocol(
             "auth chunk after authentication".into(),
         )),
-        _ => Ok(match reassembler.feed(header, payload)? {
-            Some(Assembled::Message {
-                kind,
-                priority,
-                id,
-                payload,
-            }) => Some(Inbound::Message {
-                kind,
-                priority,
-                id,
-                payload,
-            }),
-            Some(Assembled::TooLarge { kind, id, .. }) => Some(Inbound::TooLarge { kind, id }),
-            None => None,
+        ChunkKind::WindowUpdate => {
+            let len = payload
+                .first_chunk::<4>()
+                .map(|b| u32::from_le_bytes(*b))
+                .ok_or_else(|| TransportError::Protocol("short window update".into()))?;
+            core.mux.release(len)?;
+            Ok(None)
+        }
+        _ => Ok({
+            if !header.kind.is_control() && header.priority.is_flow_controlled() {
+                // Acknowledge on receipt: the window bounds bytes in transit, while a slow
+                // consumer is handled by the bounded inbound channel.
+                core.mux.record_received(payload.len());
+            }
+            match reassembler.feed(header, payload)? {
+                Some(Assembled::Message {
+                    kind,
+                    priority,
+                    id,
+                    payload,
+                }) => Some(Inbound::Message {
+                    kind,
+                    priority,
+                    id,
+                    payload,
+                }),
+                Some(Assembled::TooLarge { kind, id, .. }) => Some(Inbound::TooLarge { kind, id }),
+                None => None,
+            }
         }),
     }
 }

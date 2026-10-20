@@ -35,6 +35,8 @@ pub enum ChunkKind {
     Auth = 11,
     /// Polite close with a reason code.
     Close = 12,
+    /// Flow control credit: u32 LE count of `Stream` / `Bulk` payload bytes received.
+    WindowUpdate = 13,
 }
 
 impl ChunkKind {
@@ -52,6 +54,7 @@ impl ChunkKind {
             10 => Self::Pong,
             11 => Self::Auth,
             12 => Self::Close,
+            13 => Self::WindowUpdate,
             _ => return None,
         })
     }
@@ -60,7 +63,7 @@ impl ChunkKind {
     pub fn is_control(self) -> bool {
         matches!(
             self,
-            Self::Ping | Self::Pong | Self::Cancel | Self::Close | Self::Auth
+            Self::Ping | Self::Pong | Self::Cancel | Self::Close | Self::Auth | Self::WindowUpdate
         )
     }
 }
@@ -92,6 +95,11 @@ impl Priority {
 
     pub fn index(self) -> usize {
         self as usize
+    }
+
+    /// `Stream` and `Bulk` data is limited by the flow control window.
+    pub fn is_flow_controlled(self) -> bool {
+        matches!(self, Self::Stream | Self::Bulk)
     }
 
     /// WFQ weight of this level.
@@ -226,7 +234,7 @@ mod tests {
 
     #[test]
     fn every_kind_round_trips() -> Result<(), TransportError> {
-        for raw in 1..=12u8 {
+        for raw in 1..=13u8 {
             let kind = ChunkKind::from_u8(raw)
                 .ok_or_else(|| TransportError::Protocol("missing kind".into()))?;
             let chunk = encode_chunk(&ChunkHeader::new(kind, Priority::Normal, 7, false), &[]);
@@ -242,7 +250,7 @@ mod tests {
     fn rejects_bad_headers() {
         assert!(ChunkHeader::parse(&[1, 0, 0]).is_err());
         assert!(ChunkHeader::parse(&[0, 0, 0, 0, 0, 0, 0, 0]).is_err());
-        assert!(ChunkHeader::parse(&[13, 0, 0, 0, 0, 0, 0, 0]).is_err());
+        assert!(ChunkHeader::parse(&[14, 0, 0, 0, 0, 0, 0, 0]).is_err());
         assert!(ChunkHeader::parse(&[1, 0, 4, 0, 0, 0, 0, 0]).is_err());
     }
 

@@ -3,7 +3,8 @@ use crate::connection::ConnectionLimits;
 use crate::connection::setup::validate_protocol_string;
 use crate::error::TransportError;
 use crate::frame::{
-    DEFAULT_CHUNK_SIZE, DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MAX_PARTIAL_MESSAGES, MAX_CHUNK_SIZE,
+    DEFAULT_CHUNK_SIZE, DEFAULT_FLOW_WINDOW, DEFAULT_MAX_MESSAGE_SIZE,
+    DEFAULT_MAX_PARTIAL_MESSAGES, MAX_CHUNK_SIZE,
 };
 use crate::runtime::Duration;
 use std::sync::Arc;
@@ -21,6 +22,11 @@ pub struct ClientConfig {
     pub max_partial_messages: usize,
     /// Outgoing queue capacity per priority level, in chunks.
     pub queue_capacity: usize,
+    /// Unacknowledged `Stream` / `Bulk` payload bytes allowed in flight; 0 disables flow control.
+    ///
+    /// Bounds how long low priority data in socket buffers can delay `Normal` traffic
+    /// (about `flow_window / bandwidth`) and caps low priority throughput at `flow_window / RTT`.
+    pub flow_window: usize,
     /// Capacity of the incoming event channel of each `EventReceiver`.
     pub event_capacity: usize,
     /// Ping after this long without incoming frames.
@@ -70,6 +76,7 @@ impl ClientConfig {
             max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
             max_partial_messages: DEFAULT_MAX_PARTIAL_MESSAGES,
             queue_capacity: 1024,
+            flow_window: DEFAULT_FLOW_WINDOW,
             event_capacity: 256,
             heartbeat_interval: Duration::from_secs(15),
             heartbeat_timeout: Duration::from_secs(10),
@@ -115,6 +122,7 @@ impl ClientConfig {
             max_partial_messages: self.max_partial_messages,
             queue_capacity: self.queue_capacity,
             incoming_capacity: self.event_capacity,
+            flow_window: self.flow_window,
             heartbeat_interval: self.heartbeat_interval,
             heartbeat_timeout: self.heartbeat_timeout,
         }
