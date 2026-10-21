@@ -92,7 +92,10 @@ pub(crate) async fn connect(
     >,
     TransportError,
 > {
-    let (stream, _) = tokio_tungstenite::connect_async(url)
+    let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(crate::frame::MAX_LINK_MESSAGE))
+        .max_frame_size(Some(crate::frame::MAX_LINK_MESSAGE));
+    let (stream, _) = tokio_tungstenite::connect_async_with_config(url, Some(config), false)
         .await
         .map_err(|e| TransportError::ConnectionFailed(e.to_string()))?;
     Ok(TungsteniteLink::new(stream))

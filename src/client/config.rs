@@ -45,6 +45,9 @@ pub struct ClientConfig {
     pub offline_grace: Duration,
     /// How long an old connection may finish its requests after a seamless switch.
     pub drain_timeout: Duration,
+    /// While online on a lower ranked endpoint (e.g. `Remote` at home after a missed
+    /// `Local` probe), retry the better ones this often; zero disables it.
+    pub upgrade_interval: Duration,
     /// Pause between full endpoint cycles.
     pub backoff: Arc<dyn BackoffStrategy>,
     /// Skip Noise (tests only).
@@ -86,6 +89,7 @@ impl ClientConfig {
             request_timeout: Duration::from_secs(30),
             offline_grace: Duration::from_secs(5),
             drain_timeout: Duration::from_secs(5),
+            upgrade_interval: Duration::from_secs(120),
             backoff: Arc::new(ExponentialBackoff::new(
                 Duration::from_secs(1),
                 2.0,

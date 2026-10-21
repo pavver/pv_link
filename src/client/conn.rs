@@ -12,11 +12,16 @@ use std::pin::pin;
 use std::sync::Arc;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
-pub(crate) type StreamItem = Result<Vec<u8>, TransportError>;
+/// Final outcome of a streamed response, delivered after its last item.
+pub(crate) type StreamEnd = oneshot::Receiver<Result<(), TransportError>>;
 
 enum Pending {
     Single(oneshot::Sender<Result<Vec<u8>, TransportError>>),
-    Stream(mpsc::Sender<StreamItem>),
+    Stream {
+        items: mpsc::Sender<Vec<u8>>,
+        /// Separate from `items` so the outcome is never lost when the item buffer is full.
+        end: oneshot::Sender<Result<(), TransportError>>,
+    },
 }
 
 struct Table {
@@ -96,9 +101,9 @@ impl ClientConn {
         entry
     }
 
-    fn stream_sender(&self, id: u32) -> Option<mpsc::Sender<StreamItem>> {
+    fn stream_sender(&self, id: u32) -> Option<mpsc::Sender<Vec<u8>>> {
         match self.table.lock().pending.get(&id) {
-            Some(Pending::Stream(tx)) => Some(tx.clone()),
+            Some(Pending::Stream { items, .. }) => Some(items.clone()),
             _ => None,
         }
     }
@@ -131,15 +136,16 @@ impl ClientConn {
         payload: Vec<u8>,
         priority: Priority,
         capacity: usize,
-    ) -> Result<(mpsc::Receiver<StreamItem>, CancelGuard), TransportError> {
-        let (tx, rx) = mpsc::channel(capacity.max(1));
-        let id = self.register(Pending::Stream(tx));
+    ) -> Result<(mpsc::Receiver<Vec<u8>>, StreamEnd, CancelGuard), TransportError> {
+        let (items, rx) = mpsc::channel(capacity.max(1));
+        let (end, end_rx) = oneshot::channel();
+        let id = self.register(Pending::Stream { items, end });
         let mut guard = CancelGuard::new(Arc::clone(self), id);
         self.core
             .send(ChunkKind::Request, priority, id, payload)
             .await?;
         guard.sent = true;
-        Ok((rx, guard))
+        Ok((rx, end_rx, guard))
     }
 
     pub(crate) async fn send_event(
@@ -179,14 +185,7 @@ impl ClientConn {
             table.pending.drain().map(|(_, p)| p).collect()
         };
         for entry in drained {
-            match entry {
-                Pending::Single(tx) => {
-                    let _ = tx.send(Err(error.clone()));
-                }
-                Pending::Stream(tx) => {
-                    let _ = tx.try_send(Err(error.clone()));
-                }
-            }
+            deliver(entry, Err(error.clone()));
         }
         self.idle.notify_waiters();
     }
@@ -234,9 +233,12 @@ fn deliver(entry: Pending, result: Result<Vec<u8>, TransportError>) {
         Pending::Single(tx) => {
             let _ = tx.send(result);
         }
-        Pending::Stream(tx) => {
-            // The item is followed by the end of the stream (sender dropped).
-            let _ = tx.try_send(result);
+        Pending::Stream { items, end } => {
+            let outcome = result.map(|payload| {
+                // A plain response to a stream request: one item, then the end.
+                let _ = items.try_send(payload);
+            });
+            let _ = end.send(outcome);
         }
     }
 }
@@ -261,19 +263,24 @@ async fn dispatch(
                 ChunkKind::StreamItem => {
                     if let Some(tx) = conn.stream_sender(id) {
                         // Backpressure: a slow stream consumer slows down reading.
-                        let _ = tx.send(Ok(payload)).await;
+                        let _ = tx.send(payload).await;
                     }
                 }
                 ChunkKind::StreamEnd => match conn.take(id) {
-                    Some(Pending::Stream(tx)) if !payload.is_empty() => {
-                        let _ = tx.send(Err(TransportError::Remote(payload))).await;
+                    Some(Pending::Stream { end, .. }) => {
+                        let outcome = if payload.is_empty() {
+                            Ok(())
+                        } else {
+                            Err(TransportError::Remote(payload))
+                        };
+                        let _ = end.send(outcome);
                     }
                     Some(Pending::Single(tx)) => {
                         let _ = tx.send(Err(TransportError::Protocol(
                             "stream end for a single request".into(),
                         )));
                     }
-                    _ => {}
+                    None => {}
                 },
                 ChunkKind::Error => {
                     if let Some(entry) = conn.take(id) {

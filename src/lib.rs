@@ -63,7 +63,7 @@ pub mod server;
 
 pub use auth::{AuthDecision, ClientAuth, NoAuth};
 pub use error::TransportError;
-pub use frame::{CloseReason, Priority};
+pub use frame::{CloseReason, MAX_LINK_MESSAGE, Priority};
 
 #[cfg(feature = "crypto")]
 pub use auth::{AcceptAll, ServerAuth};

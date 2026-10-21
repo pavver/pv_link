@@ -22,7 +22,7 @@ use crate::crypto::KeyStore;
 use crate::error::TransportError;
 use crate::frame::Priority;
 use crate::runtime::{Instant, sleep, spawn_detached, timeout};
-use conn::{CancelGuard, ClientConn, StreamItem};
+use conn::{CancelGuard, ClientConn, StreamEnd};
 use events::{ConnectionHub, EventHub};
 use parking_lot::Mutex;
 use std::future::pending;
@@ -207,6 +207,7 @@ impl TransportClient {
             shared: Arc::clone(&self.shared),
             start: Some((payload, priority)),
             rx: None,
+            end: None,
             guard: None,
             done: false,
         }
@@ -261,7 +262,8 @@ impl Drop for TransportClient {
 pub struct ResponseStream {
     shared: Arc<Shared>,
     start: Option<(Vec<u8>, Priority)>,
-    rx: Option<mpsc::Receiver<StreamItem>>,
+    rx: Option<mpsc::Receiver<Vec<u8>>>,
+    end: Option<StreamEnd>,
     guard: Option<CancelGuard>,
     done: bool,
 }
@@ -280,8 +282,9 @@ impl ResponseStream {
                     .await
             };
             match timeout(shared.config.request_timeout, open).await {
-                Ok(Ok((rx, guard))) => {
+                Ok(Ok((rx, end, guard))) => {
                     self.rx = Some(rx);
+                    self.end = Some(end);
                     self.guard = Some(guard);
                 }
                 Ok(Err(e)) => {
@@ -294,18 +297,16 @@ impl ResponseStream {
                 }
             }
         }
-        let item = self.rx.as_mut()?.recv().await;
-        match item {
-            Some(Ok(data)) => Some(Ok(data)),
-            Some(Err(e)) => {
-                self.finish();
-                Some(Err(e))
-            }
-            None => {
-                self.finish();
-                None
-            }
+        if let Some(data) = self.rx.as_mut()?.recv().await {
+            return Some(Ok(data));
         }
+        // All items are consumed; the outcome tells a complete stream from a broken one.
+        let outcome = match self.end.take() {
+            Some(end) => end.await.unwrap_or(Err(TransportError::ConnectionLost)),
+            None => Err(TransportError::ConnectionLost),
+        };
+        self.finish();
+        outcome.err().map(Err)
     }
 
     fn finish(&mut self) {

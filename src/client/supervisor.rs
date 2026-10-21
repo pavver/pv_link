@@ -64,6 +64,7 @@ enum Wake {
     ActiveLost,
     BackoffElapsed,
     RttChanged,
+    UpgradeDue,
 }
 
 pub(crate) struct Supervisor {
@@ -78,6 +79,8 @@ pub(crate) struct Supervisor {
     rtt: Option<watch::Receiver<Option<Duration>>>,
     dial: Option<DialTask>,
     last_connection: Option<ConnectionId>,
+    /// Next background attempt to reach a better ranked endpoint.
+    next_upgrade: Option<Instant>,
 }
 
 impl Supervisor {
@@ -94,6 +97,7 @@ impl Supervisor {
             rtt: None,
             dial: None,
             last_connection: None,
+            next_upgrade: None,
         }
     }
 
@@ -106,6 +110,7 @@ impl Supervisor {
                 _ = active_closed(&self.active) => Wake::ActiveLost,
                 _ = backoff_elapsed(self.mode) => Wake::BackoffElapsed,
                 _ = rtt_changed(&mut self.rtt) => Wake::RttChanged,
+                _ = deadline(self.next_upgrade) => Wake::UpgradeDue,
             };
             match wake {
                 Wake::Shutdown => break,
@@ -117,6 +122,10 @@ impl Supervisor {
                 Wake::ActiveLost => self.on_active_lost(),
                 Wake::BackoffElapsed => self.start_cycle(),
                 Wake::RttChanged => self.publish_online(),
+                Wake::UpgradeDue => {
+                    self.next_upgrade = None;
+                    self.try_switch();
+                }
             }
         }
         self.dial = None;
@@ -275,6 +284,7 @@ impl Supervisor {
         if better.is_empty() {
             return;
         }
+        self.next_upgrade = None;
         tracing::debug!(from = %active.endpoint.id, to = %better[0].id, "trying a better endpoint");
         let fut = run_cycle(
             Arc::clone(&self.shared),
@@ -297,6 +307,7 @@ impl Supervisor {
             Ok((endpoint, dialed)) => self.activate(endpoint, dialed),
             Err(e) if switch && still_online => {
                 tracing::debug!(error = ?e, "background switch failed; keeping current connection");
+                self.schedule_upgrade();
                 self.publish_online();
             }
             Err(DialError::Transient(e)) => {
@@ -359,6 +370,7 @@ impl Supervisor {
         self.rtt = Some(conn.rtt());
         self.active_since = Some(Instant::now());
         self.mode = Mode::Online;
+        self.schedule_upgrade();
         self.shared.active.send_replace(Some(Arc::clone(&conn)));
         self.shared
             .conn_events
@@ -398,6 +410,7 @@ impl Supervisor {
     fn drop_active(&mut self, reason: CloseReason) {
         self.rtt = None;
         self.active_since = None;
+        self.next_upgrade = None;
         let Some(conn) = self.active.take() else {
             return;
         };
@@ -407,6 +420,22 @@ impl Supervisor {
             connection_id: conn.id(),
             reason: conn.close_info().map(|i| i.reason),
         });
+    }
+
+    /// Plan a background attempt if a better ranked endpoint than the active one exists.
+    fn schedule_upgrade(&mut self) {
+        self.next_upgrade = None;
+        let interval = self.shared.config.upgrade_interval;
+        let (Some(profile), Some(active)) = (self.profile.as_ref(), self.active.as_ref()) else {
+            return;
+        };
+        if interval.is_zero() {
+            return;
+        }
+        let best = profile.candidates(self.hint.as_ref()).into_iter().next();
+        if best.is_some_and(|ep| ep.id != active.endpoint.id) {
+            self.next_upgrade = Some(Instant::now() + interval);
+        }
     }
 
     fn enter_offline(&mut self) {
@@ -512,6 +541,13 @@ async fn backoff_elapsed(mode: Mode) {
     match mode {
         Mode::Backoff { until } => sleep_until(until).await,
         _ => pending().await,
+    }
+}
+
+async fn deadline(at: Option<Instant>) {
+    match at {
+        Some(at) => sleep_until(at).await,
+        None => pending().await,
     }
 }
 

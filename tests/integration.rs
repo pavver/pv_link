@@ -259,6 +259,18 @@ async fn run_session(mut conn: ServerConnection, cancels_tx: mpsc::UnboundedSend
                             }
                             let _ = handle.stream_end(id, None).await;
                         }
+                    } else if let Some(rest) = payload.strip_prefix(b"stream-close:") {
+                        // Items, then the connection closes without a stream end.
+                        let n = std::str::from_utf8(rest)
+                            .ok()
+                            .and_then(|s| s.parse::<u8>().ok())
+                            .unwrap_or(0);
+                        for i in 0..n {
+                            if handle.stream_item(id, vec![i; 16]).await.is_err() {
+                                return;
+                            }
+                        }
+                        handle.close(CloseReason::Normal);
                     } else if payload == b"close-replaced" {
                         let _ = handle.respond(id, b"ok".to_vec()).await;
                         handle.close(CloseReason::Replaced);
@@ -986,5 +998,98 @@ async fn close_replaced_reports_reason() -> Result<(), Box<dyn std::error::Error
         return Err("expected Lost event".into());
     }
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn broken_stream_is_not_reported_as_complete()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let server = start_server(ServerOpts::default()).await?;
+
+    // A one-item buffer is full when the connection drops.
+    let mut config = default_client_config()?;
+    config.event_capacity = 1;
+    let client = TransportClient::new(
+        config,
+        Arc::new(TestClientAuth::new(None)),
+        Arc::new(MemoryKeyStore::new()),
+    );
+    let mut state_rx = client.state();
+    client.set_profile(make_profile("prof_broken", server.addr, Some(server.key)))?;
+    wait_state(&mut state_rx, |s| s.is_online()).await?;
+
+    let mut stream = client.request_stream(b"stream-close:3".to_vec(), Priority::Normal);
+    let mut items = 0;
+    let outcome = loop {
+        match tokio::time::timeout(Duration::from_secs(5), stream.next()).await? {
+            Some(Ok(_)) => {
+                items += 1;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Some(Err(e)) => break Some(e),
+            None => break None,
+        }
+    };
+    assert_eq!(items, 3);
+    assert_eq!(outcome, Some(TransportError::ConnectionLost));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn returns_to_local_endpoint_without_network_change()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let keypair = Keypair::generate()?;
+    let remote = start_server_with_key(keypair.clone(), ServerOpts::default()).await?;
+    // Reserve an address for the local server, which is down at first.
+    let lan_addr = TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
+
+    let profile = ServerProfile {
+        id: "prof_upgrade".into(),
+        endpoints: vec![
+            Endpoint {
+                id: EndpointId::new("remote"),
+                url: format!("ws://{}", remote.addr),
+                kind: EndpointKind::Remote,
+                enabled: true,
+            },
+            Endpoint {
+                id: EndpointId::new("lan"),
+                url: format!("ws://{lan_addr}"),
+                kind: EndpointKind::Local {
+                    ssids: vec!["Home".into()],
+                },
+                enabled: true,
+            },
+        ],
+        server_key: Some(keypair.public),
+        forced_endpoint: None,
+    };
+
+    let mut config = default_client_config()?;
+    config.upgrade_interval = Duration::from_millis(300);
+    let client = TransportClient::new(
+        config,
+        Arc::new(TestClientAuth::new(None)),
+        Arc::new(MemoryKeyStore::new()),
+    );
+    let mut state_rx = client.state();
+    client.network_changed(NetworkHint::Wifi {
+        ssid: Some("Home".into()),
+    });
+    client.set_profile(profile)?;
+    wait_state(
+        &mut state_rx,
+        |s| matches!(s, TransportState::Online { endpoint, .. } if endpoint.0 == "remote"),
+    )
+    .await?;
+
+    let _lan = start_server_on_addr(lan_addr, keypair, ServerOpts::default()).await?;
+    wait_state(
+        &mut state_rx,
+        |s| matches!(s, TransportState::Online { endpoint, .. } if endpoint.0 == "lan"),
+    )
+    .await?;
+    let resp = client.request(b"echo".to_vec(), Priority::Normal).await?;
+    assert_eq!(resp, b"echo");
     Ok(())
 }

@@ -14,6 +14,11 @@ pub use reassembly::{Assembled, Reassembler};
 /// Noise transport messages are limited to 65535 bytes including the 16-byte AEAD tag.
 pub const MAX_CHUNK_SIZE: usize = 65535 - 16 - HEADER_LEN;
 
+/// Largest WebSocket message the transport sends (one Noise transport message).
+/// Servers should cap the WebSocket message and frame size at it, so a peer cannot
+/// make them buffer large messages before authentication.
+pub const MAX_LINK_MESSAGE: usize = 65535;
+
 /// Default payload bytes per chunk.
 pub const DEFAULT_CHUNK_SIZE: usize = 16 * 1024;
 

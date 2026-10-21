@@ -224,10 +224,18 @@ where
         if core.mux.is_closing() && core.mux.is_drained() {
             let reason = core.close_info().map_or(CloseReason::Normal, |i| i.reason);
             let header = ChunkHeader::new(ChunkKind::Close, Priority::RealTime, 0, true);
-            if let Ok(sealed) = tx.seal(&encode_chunk(&header, &[reason as u8])) {
-                let _ = sink.send(LinkMessage::Binary(sealed)).await;
+            // A peer that stops reading must not keep the socket alive: the graceful
+            // close timer cancels `closed`.
+            let finish = async {
+                if let Ok(sealed) = tx.seal(&encode_chunk(&header, &[reason as u8])) {
+                    let _ = sink.send(LinkMessage::Binary(sealed)).await;
+                }
+                let _ = sink.close().await;
+            };
+            tokio::select! {
+                _ = finish => {}
+                _ = core.closed.cancelled() => {}
             }
-            let _ = sink.close().await;
             break;
         }
         tokio::select! {
