@@ -11,7 +11,7 @@ use super::state::{ConnectionEvent, TransportState};
 use crate::connection::ConnectionId;
 use crate::error::TransportError;
 use crate::frame::CloseReason;
-use crate::runtime::{BoxFuture, Duration, Instant, sleep_until, spawn_detached};
+use crate::runtime::{BoxFuture, Duration, Instant, MaybeArc, sleep_until, spawn_detached};
 use std::future::pending;
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
@@ -60,7 +60,7 @@ enum Wake {
 }
 
 pub(crate) struct Supervisor {
-    shared: Arc<Shared>,
+    shared: MaybeArc<Shared>,
     commands: mpsc::UnboundedReceiver<Command>,
     profile: Option<ServerProfile>,
     hint: Option<NetworkHint>,
@@ -76,7 +76,10 @@ pub(crate) struct Supervisor {
 }
 
 impl Supervisor {
-    pub(crate) fn new(shared: Arc<Shared>, commands: mpsc::UnboundedReceiver<Command>) -> Self {
+    pub(crate) fn new(
+        shared: MaybeArc<Shared>,
+        commands: mpsc::UnboundedReceiver<Command>,
+    ) -> Self {
         Self {
             shared,
             commands,
@@ -246,7 +249,7 @@ impl Supervisor {
             return;
         }
         let fut = run_cycle(
-            Arc::clone(&self.shared),
+            MaybeArc::clone(&self.shared),
             candidates,
             profile.server_key,
             profile.id.clone(),
@@ -279,7 +282,7 @@ impl Supervisor {
         self.next_upgrade = None;
         tracing::debug!(from = %active.endpoint.id, to = %better[0].id, "trying a better endpoint");
         let fut = run_cycle(
-            Arc::clone(&self.shared),
+            MaybeArc::clone(&self.shared),
             better,
             profile.server_key,
             profile.id.clone(),

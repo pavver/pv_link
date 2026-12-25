@@ -30,12 +30,12 @@ Before every commit:
 cargo fmt --check
 cargo test --all-features
 cargo clippy --all-targets --all-features -- -D warnings
-cargo build --target wasm32-unknown-unknown
+cargo clippy --all-targets --no-default-features -- -D warnings
+cargo clippy --all-targets --no-default-features --features crypto -- -D warnings
+cargo clippy --target wasm32-unknown-unknown -- -D warnings
 ```
 
 - A bug fix starts with a test that fails for that bug.
-- `cargo clippy --target wasm32-unknown-unknown` still reports `arc_with_non_send_sync` in `client/mod.rs`
-  (inherited); it goes away with the browser adapter rework.
 
 ## Commits
 

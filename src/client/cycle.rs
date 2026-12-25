@@ -6,7 +6,7 @@ use super::profile::{Endpoint, EndpointId};
 use super::state::TransportState;
 use crate::crypto::{PublicKey, load_or_create_device_key};
 use crate::error::TransportError;
-use std::sync::Arc;
+use crate::runtime::MaybeArc;
 
 /// How the attempt shows in the transport state.
 #[derive(Clone)]
@@ -19,7 +19,7 @@ pub(super) enum Report {
 pub(super) type CycleResult = Result<(Endpoint, Dialed), DialError>;
 
 pub(super) async fn run_cycle(
-    shared: Arc<Shared>,
+    shared: MaybeArc<Shared>,
     candidates: Vec<Endpoint>,
     pinned: Option<PublicKey>,
     profile_id: String,

@@ -81,6 +81,14 @@ pub trait MaybeSendSync {}
 #[cfg(target_arch = "wasm32")]
 impl<T: ?Sized> MaybeSendSync for T {}
 
+/// Pointer shared between tasks: `Arc` on native targets, `Rc` on wasm32, where nothing is `Send`.
+#[cfg(all(feature = "ws", not(target_arch = "wasm32")))]
+pub(crate) type MaybeArc<T> = std::sync::Arc<T>;
+
+/// Pointer shared between tasks: `Arc` on native targets, `Rc` on wasm32, where nothing is `Send`.
+#[cfg(all(feature = "ws", target_arch = "wasm32"))]
+pub(crate) type MaybeArc<T> = std::rc::Rc<T>;
+
 /// Boxed future that is `Send` on native targets.
 #[cfg(not(target_arch = "wasm32"))]
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;

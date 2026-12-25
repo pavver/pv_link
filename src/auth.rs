@@ -38,8 +38,6 @@ pub(crate) mod server_code {
 /// Client side authentication data provider.
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
-// async_trait marks the boxed futures #[must_use].
-#[allow(clippy::double_must_use)]
 pub trait ClientAuth: MaybeSendSync {
     /// First message after the handshake (e.g. device name, platform).
     async fn hello(&self) -> Vec<u8>;
@@ -75,7 +73,6 @@ pub enum AuthDecision {
 /// Rate limiting of password attempts (per IP / per device) is the implementor's responsibility.
 #[cfg(feature = "crypto")]
 #[async_trait]
-#[allow(clippy::double_must_use)]
 pub trait ServerAuth: Send + Sync {
     async fn on_hello(&self, peer_key: &PublicKey, hello: &[u8]) -> AuthDecision;
     async fn on_credentials(&self, peer_key: &PublicKey, credentials: &[u8]) -> AuthDecision;

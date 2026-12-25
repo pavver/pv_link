@@ -22,7 +22,7 @@ use crate::auth::ClientAuth;
 use crate::crypto::KeyStore;
 use crate::error::TransportError;
 use crate::frame::Priority;
-use crate::runtime::{Instant, sleep, spawn_detached, timeout};
+use crate::runtime::{Instant, MaybeArc, sleep, spawn_detached, timeout};
 use conn::{CancelGuard, ClientConn, StreamEnd};
 
 /// A value handed to a caller that stopped waiting (its receiver is gone) has nowhere to go;
@@ -131,7 +131,7 @@ impl Shared {
 ///
 /// Dropping the client shuts down all background tasks.
 pub struct TransportClient {
-    shared: Arc<Shared>,
+    shared: MaybeArc<Shared>,
     commands: mpsc::UnboundedSender<Command>,
 }
 
@@ -142,7 +142,7 @@ impl TransportClient {
         let (active, _) = watch::channel(None);
         let (commands, commands_rx) = mpsc::unbounded_channel();
         let events = Arc::new(EventHub::new(config.event_capacity));
-        let shared = Arc::new(Shared {
+        let shared = MaybeArc::new(Shared {
             config,
             auth,
             keys,
@@ -153,7 +153,7 @@ impl TransportClient {
             conn_events: ConnectionHub::default(),
             shutdown: CancellationToken::new(),
         });
-        spawn_detached(Supervisor::new(Arc::clone(&shared), commands_rx).run());
+        spawn_detached(Supervisor::new(MaybeArc::clone(&shared), commands_rx).run());
         Self { shared, commands }
     }
 
@@ -213,7 +213,7 @@ impl TransportClient {
     /// Dropping the stream sends `Cancel`.
     pub fn request_stream(&self, payload: Vec<u8>, priority: Priority) -> ResponseStream {
         ResponseStream {
-            shared: Arc::clone(&self.shared),
+            shared: MaybeArc::clone(&self.shared),
             start: Some((payload, priority)),
             rx: None,
             end: None,
@@ -269,7 +269,7 @@ impl Drop for TransportClient {
 
 /// Items of a streamed response. Dropping it cancels the stream on the server.
 pub struct ResponseStream {
-    shared: Arc<Shared>,
+    shared: MaybeArc<Shared>,
     start: Option<(Vec<u8>, Priority)>,
     rx: Option<mpsc::Receiver<Vec<u8>>>,
     end: Option<StreamEnd>,
