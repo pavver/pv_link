@@ -1,4 +1,5 @@
 use super::state::ConnectionEvent;
+use super::unclaimed;
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
@@ -33,9 +34,9 @@ impl EventHub {
             return;
         };
         for sub in rest {
-            let _ = sub.send(payload.clone()).await;
+            unclaimed(sub.send(payload.clone()).await, "event");
         }
-        let _ = last.send(payload).await;
+        unclaimed(last.send(payload).await, "event");
     }
 }
 

@@ -77,8 +77,9 @@ impl DelayWindow {
         let Some(sent) = newest else {
             return;
         };
-        self.add_sample(now.saturating_duration_since(sent), now);
-        self.adjust(len, in_flight);
+        let rtt = now.saturating_duration_since(sent);
+        self.add_sample(rtt, now);
+        self.adjust(len, in_flight, rtt);
     }
 
     /// Forget everything in flight (connection reset); the learned delays are kept.
@@ -105,14 +106,19 @@ impl DelayWindow {
         }
     }
 
-    fn queuing_delay(&self) -> Duration {
-        let current = self.current.iter().min().copied().unwrap_or_default();
-        let base = self.base.iter().map(|(_, d)| *d).min().unwrap_or_default();
+    /// `latest` is already among the samples, so both minimums start from it.
+    fn queuing_delay(&self, latest: Duration) -> Duration {
+        let current = self.current.iter().copied().fold(latest, Duration::min);
+        let base = self
+            .base
+            .iter()
+            .map(|(_, d)| *d)
+            .fold(latest, Duration::min);
         current.saturating_sub(base)
     }
 
-    fn adjust(&mut self, acked: usize, in_flight: usize) {
-        let queuing = self.queuing_delay();
+    fn adjust(&mut self, acked: usize, in_flight: usize, latest: Duration) {
+        let queuing = self.queuing_delay(latest);
         let target = TARGET.as_secs_f64();
         let ratio = queuing.as_secs_f64() / target;
         let cwnd = self.cwnd as f64;

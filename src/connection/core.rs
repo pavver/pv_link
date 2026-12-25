@@ -227,10 +227,17 @@ where
             // A peer that stops reading must not keep the socket alive: the graceful
             // close timer cancels `closed`.
             let finish = async {
-                if let Ok(sealed) = tx.seal(&encode_chunk(&header, &[reason as u8])) {
-                    let _ = sink.send(LinkMessage::Binary(sealed)).await;
+                match tx.seal(&encode_chunk(&header, &[reason as u8])) {
+                    Ok(sealed) => {
+                        if let Err(e) = sink.send(LinkMessage::Binary(sealed)).await {
+                            tracing::debug!(error = %e, "failed to send close");
+                        }
+                    }
+                    Err(e) => tracing::debug!(error = %e, "failed to seal close"),
                 }
-                let _ = sink.close().await;
+                if let Err(e) = sink.close().await {
+                    tracing::debug!(error = %e, "failed to close the link");
+                }
             };
             tokio::select! {
                 _ = finish => {}

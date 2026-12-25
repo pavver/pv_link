@@ -8,6 +8,13 @@ use crate::frame::{ChunkHeader, ChunkKind, Priority, encode_chunk};
 use crate::link::{Link, LinkMessage};
 use futures_util::{SinkExt, StreamExt};
 
+/// Close a link whose setup failed; the setup error is what the caller reports.
+pub(crate) async fn abandon<L: Link>(link: &mut L) {
+    if let Err(e) = link.close().await {
+        tracing::debug!(error = %e, "closing a link after a failed setup");
+    }
+}
+
 pub(crate) const PROTOCOL_ACCEPTED: &str = "PROTOCOL_ACCEPTED";
 pub(crate) const PROTOCOL_REJECTED: &str = "PROTOCOL_REJECTED";
 
@@ -61,9 +68,7 @@ pub(crate) async fn noise_initiator<L: Link>(
     link.send(LinkMessage::Binary(hs.write()?)).await?;
     hs.read(&recv_binary(link).await?)?;
     link.send(LinkMessage::Binary(hs.write()?)).await?;
-    let remote = hs
-        .remote_static()
-        .ok_or_else(|| TransportError::HandshakeFailed("server sent no static key".into()))?;
+    let remote = hs.remote_static()?;
     let (tx, rx) = hs.into_transport()?;
     Ok((remote, TxCipher::Noise(tx), RxCipher::Noise(rx)))
 }
@@ -78,9 +83,7 @@ pub(crate) async fn noise_responder<L: Link>(
     hs.read(&recv_binary(link).await?)?;
     link.send(LinkMessage::Binary(hs.write()?)).await?;
     hs.read(&recv_binary(link).await?)?;
-    let remote = hs
-        .remote_static()
-        .ok_or_else(|| TransportError::HandshakeFailed("client sent no static key".into()))?;
+    let remote = hs.remote_static()?;
     let (tx, rx) = hs.into_transport()?;
     Ok((remote, TxCipher::Noise(tx), RxCipher::Noise(rx)))
 }

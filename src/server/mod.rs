@@ -8,14 +8,14 @@ pub use handle::{ConnectionHandle, Incoming, IncomingReceiver};
 
 use crate::auth::{AuthDecision, ServerAuth, client_code, server_code};
 use crate::connection::setup::{
-    PROTOCOL_ACCEPTED, PROTOCOL_REJECTED, noise_responder, recv_auth, recv_text, send_auth,
-    send_text,
+    PROTOCOL_ACCEPTED, PROTOCOL_REJECTED, abandon, noise_responder, recv_auth, recv_text,
+    send_auth, send_text,
 };
 use crate::connection::{ConnectionId, Core, RxCipher, TxCipher};
 use crate::crypto::PublicKey;
 use crate::error::TransportError;
 use crate::link::{Link, TungsteniteLink};
-use futures_util::{Sink, SinkExt, Stream};
+use futures_util::{Sink, Stream};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::fmt::Display;
@@ -52,17 +52,16 @@ where
         handshake(&mut link, &config, auth.as_ref()),
     )
     .await;
-    let (peer_key, auth_payload, tx, rx) = match result {
-        Ok(Ok(done)) => done,
-        Ok(Err(e)) => {
-            let _ = link.close().await;
+    let done = result.unwrap_or_else(|_elapsed| {
+        Err(TransportError::HandshakeFailed(
+            "handshake timed out".into(),
+        ))
+    });
+    let (peer_key, auth_payload, tx, rx) = match done {
+        Ok(done) => done,
+        Err(e) => {
+            abandon(&mut link).await;
             return Err(e);
-        }
-        Err(_) => {
-            let _ = link.close().await;
-            return Err(TransportError::HandshakeFailed(
-                "handshake timed out".into(),
-            ));
         }
     };
 

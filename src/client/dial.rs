@@ -4,15 +4,14 @@ use super::config::ClientConfig;
 use super::profile::{Endpoint, EndpointKind};
 use crate::auth::{ClientAuth, client_code, server_code};
 use crate::connection::setup::{
-    PROTOCOL_ACCEPTED, PROTOCOL_REJECTED, noise_initiator, recv_auth, recv_text, send_auth,
-    send_text,
+    PROTOCOL_ACCEPTED, PROTOCOL_REJECTED, abandon, noise_initiator, recv_auth, recv_text,
+    send_auth, send_text,
 };
 use crate::connection::{ConnectionId, Core, Inbound, RxCipher, TxCipher};
 use crate::crypto::{Keypair, PublicKey};
 use crate::error::TransportError;
 use crate::link::{self, Link};
 use crate::runtime::timeout;
-use futures_util::SinkExt;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -64,27 +63,23 @@ pub(crate) async fn dial(
         handshake(&mut link, pinned, device, config, auth),
     )
     .await;
-    match result {
+    let error = match result {
         Ok(Ok((server_key, auth_payload, tx, rx))) => {
             let (core, inbound) = Core::start(link, tx, rx, config.limits(), ConnectionId::next());
-            Ok(Dialed {
+            return Ok(Dialed {
                 core,
                 inbound,
                 server_key,
                 auth_payload,
-            })
+            });
         }
-        Ok(Err(e)) => {
-            let _ = link.close().await;
-            Err(e)
-        }
-        Err(_) => {
-            let _ = link.close().await;
-            Err(DialError::Transient(TransportError::HandshakeFailed(
-                "handshake timed out".into(),
-            )))
-        }
-    }
+        Ok(Err(e)) => e,
+        Err(_) => DialError::Transient(TransportError::HandshakeFailed(
+            "handshake timed out".into(),
+        )),
+    };
+    abandon(&mut link).await;
+    Err(error)
 }
 
 async fn handshake<L: Link>(

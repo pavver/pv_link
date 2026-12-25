@@ -2,6 +2,7 @@
 
 use super::events::EventHub;
 use super::profile::Endpoint;
+use super::unclaimed;
 use crate::connection::{CloseInfo, ConnectionId, Core, Inbound};
 use crate::error::TransportError;
 use crate::frame::{ChunkKind, CloseReason, ErrorCode, Priority};
@@ -10,6 +11,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::pin::pin;
 use std::sync::Arc;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 /// Final outcome of a streamed response, delivered after its last item.
@@ -230,15 +232,16 @@ impl Drop for CancelGuard {
 
 fn deliver(entry: Pending, result: Result<Vec<u8>, TransportError>) {
     match entry {
-        Pending::Single(tx) => {
-            let _ = tx.send(result);
-        }
+        Pending::Single(tx) => unclaimed(tx.send(result), "response"),
         Pending::Stream { items, end } => {
-            let outcome = result.map(|payload| {
-                // A plain response to a stream request: one item, then the end.
-                let _ = items.try_send(payload);
+            // A plain response to a stream request: one item, then the end.
+            let outcome = result.and_then(|payload| match items.try_send(payload) {
+                Ok(()) | Err(TrySendError::Closed(_)) => Ok(()),
+                Err(TrySendError::Full(_)) => Err(TransportError::Protocol(
+                    "a response after stream items found the stream buffer full".into(),
+                )),
             });
-            let _ = end.send(outcome);
+            unclaimed(end.send(outcome), "stream end");
         }
     }
 }
@@ -263,7 +266,7 @@ async fn dispatch(
                 ChunkKind::StreamItem => {
                     if let Some(tx) = conn.stream_sender(id) {
                         // Backpressure: a slow stream consumer slows down reading.
-                        let _ = tx.send(payload).await;
+                        unclaimed(tx.send(payload).await, "stream item");
                     }
                 }
                 ChunkKind::StreamEnd => match conn.take(id) {
@@ -273,13 +276,14 @@ async fn dispatch(
                         } else {
                             Err(TransportError::Remote(payload))
                         };
-                        let _ = end.send(outcome);
+                        unclaimed(end.send(outcome), "stream end");
                     }
-                    Some(Pending::Single(tx)) => {
-                        let _ = tx.send(Err(TransportError::Protocol(
+                    Some(Pending::Single(tx)) => unclaimed(
+                        tx.send(Err(TransportError::Protocol(
                             "stream end for a single request".into(),
-                        )));
-                    }
+                        ))),
+                        "response",
+                    ),
                     None => {}
                 },
                 ChunkKind::Error => {
@@ -302,11 +306,44 @@ async fn dispatch(
                 if kind != ChunkKind::Event
                     && let Some(entry) = conn.take(id)
                 {
-                    let _ = conn.core.send_control(ChunkKind::Cancel, id, &[]);
+                    if let Err(e) = conn.core.send_control(ChunkKind::Cancel, id, &[]) {
+                        tracing::debug!(connection = %conn.id(), error = %e, "failed to send cancel");
+                    }
                     deliver(entry, Err(TransportError::MessageTooLarge { max }));
                 }
             }
         }
     }
     conn.fail_all(TransportError::ConnectionLost);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_response_that_finds_the_stream_buffer_full_ends_the_stream_with_an_error() {
+        let (items, mut items_rx) = mpsc::channel(1);
+        let (end, mut end_rx) = oneshot::channel();
+        assert!(items.try_send(b"item".to_vec()).is_ok());
+
+        deliver(Pending::Stream { items, end }, Ok(b"response".to_vec()));
+
+        assert_eq!(items_rx.try_recv().ok(), Some(b"item".to_vec()));
+        assert!(matches!(
+            end_rx.try_recv(),
+            Ok(Err(TransportError::Protocol(_)))
+        ));
+    }
+
+    #[test]
+    fn a_plain_response_to_a_stream_request_is_one_item_then_the_end() {
+        let (items, mut items_rx) = mpsc::channel(1);
+        let (end, mut end_rx) = oneshot::channel();
+
+        deliver(Pending::Stream { items, end }, Ok(b"response".to_vec()));
+
+        assert_eq!(items_rx.try_recv().ok(), Some(b"response".to_vec()));
+        assert!(matches!(end_rx.try_recv(), Ok(Ok(()))));
+    }
 }
