@@ -78,6 +78,8 @@ impl From<pv_link_core::Error> for TransportError {
             pv_link_core::Error::Protocol(text) => Self::Protocol(text),
             pv_link_core::Error::Handshake(text) => Self::HandshakeFailed(text),
             pv_link_core::Error::Key(text) => Self::KeyStore(text),
+            pv_link_core::Error::Closed => Self::ConnectionLost,
+            pv_link_core::Error::TooLarge { max } => Self::MessageTooLarge { max },
         }
     }
 }
@@ -100,6 +102,11 @@ mod tests {
             (
                 pv_link_core::Error::Key("k".into()),
                 TransportError::KeyStore("k".into()),
+            ),
+            (pv_link_core::Error::Closed, TransportError::ConnectionLost),
+            (
+                pv_link_core::Error::TooLarge { max: 9 },
+                TransportError::MessageTooLarge { max: 9 },
             ),
         ];
         for (core, transport) in cases {

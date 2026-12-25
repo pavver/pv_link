@@ -1,6 +1,6 @@
 # mux
 
-The outgoing multiplexer: messages queue per priority and are cut into chunks as they go.
+The outgoing multiplexer of a connection: `pv_link_core::mux` behind a lock, with a clock and wakeups.
+Order, chunking and the flow window are the core's; this folder only shares them between tasks.
 
-- `mod.rs` - WFQ over chunks, bounded queues, control frames out of band
-- `delay.rs` - delay-based flow window for Stream and Bulk (LEDBAT-like)
+- `mod.rs` - the shared mux: lock, timestamps, writer and sender wakeups
