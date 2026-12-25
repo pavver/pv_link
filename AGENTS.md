@@ -30,6 +30,7 @@ Before every commit:
 cargo fmt --check
 cargo test --all-features
 cargo clippy --all-targets --all-features -- -D warnings
+cargo clippy --all-targets --features server -- -D warnings
 cargo clippy --all-targets --no-default-features -- -D warnings
 cargo clippy --all-targets --no-default-features --features crypto -- -D warnings
 cargo clippy --target wasm32-unknown-unknown -- -D warnings

@@ -25,7 +25,14 @@ use crate::error::TransportError;
 use crate::frame::Priority;
 use crate::runtime::{Duration, Instant, MaybeArc, sleep, spawn_detached, timeout};
 use conn::{CancelGuard, ClientConn, StreamEnd};
+use events::{ConnectionHub, EventHub};
+use parking_lot::Mutex;
 use policy::wait_for;
+use std::future::pending;
+use std::sync::Arc;
+use supervisor::{Command, Supervisor};
+use tokio::sync::{mpsc, watch};
+use tokio_util::sync::CancellationToken;
 
 /// A value handed to a caller that stopped waiting (its receiver is gone) has nowhere to go;
 /// that is no error of the transport, so it is only traced.
@@ -34,13 +41,6 @@ pub(crate) fn unclaimed<E>(handed: Result<(), E>, what: &'static str) {
         tracing::trace!(what, "receiver gone, value dropped");
     }
 }
-use events::{ConnectionHub, EventHub};
-use parking_lot::Mutex;
-use std::future::pending;
-use std::sync::Arc;
-use supervisor::{Command, Supervisor};
-use tokio::sync::{mpsc, watch};
-use tokio_util::sync::CancellationToken;
 
 /// State shared between the public handle, the supervisor and request futures.
 pub(crate) struct Shared {

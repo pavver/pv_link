@@ -101,6 +101,7 @@ struct ServerOpts {
     ignore_incoming: bool,
     flow_window: Option<usize>,
     max_message_size: Option<usize>,
+    #[cfg(feature = "insecure-plain")]
     insecure_plain: bool,
 }
 
@@ -115,6 +116,7 @@ impl Default for ServerOpts {
             ignore_incoming: false,
             flow_window: None,
             max_message_size: None,
+            #[cfg(feature = "insecure-plain")]
             insecure_plain: false,
         }
     }
@@ -167,7 +169,10 @@ async fn start_server_internal(
     if let Some(max) = opts.max_message_size {
         config.max_message_size = max;
     }
-    config.insecure_plain = opts.insecure_plain;
+    #[cfg(feature = "insecure-plain")]
+    {
+        config.insecure_plain = opts.insecure_plain;
+    }
     if let Some(hi) = opts.heartbeat_interval {
         config.heartbeat_interval = hi;
     }
@@ -1232,27 +1237,44 @@ async fn a_request_over_the_server_limit_is_refused_as_too_large()
     Ok(())
 }
 
+#[cfg(feature = "insecure-plain")]
+fn plain_client() -> Result<TransportClient, TransportError> {
+    let mut config = default_client_config()?;
+    config.insecure_plain = true;
+    Ok(TransportClient::new(
+        config,
+        Arc::new(TestClientAuth::new(None)),
+        Arc::new(MemoryKeyStore::new()),
+    ))
+}
+
+#[cfg(feature = "insecure-plain")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_plain_test_channel_carries_requests_when_both_sides_allow_it()
+async fn the_plain_test_channel_skips_noise_on_both_sides()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let server = start_server(ServerOpts {
+    let plain = start_server(ServerOpts {
         insecure_plain: true,
         ..Default::default()
     })
     .await?;
-    let mut config = default_client_config()?;
-    config.insecure_plain = true;
-    let client = TransportClient::new(
-        config,
-        Arc::new(TestClientAuth::new(None)),
-        Arc::new(MemoryKeyStore::new()),
-    );
+    let client = plain_client()?;
     let mut state = client.state();
-    client.set_profile(make_profile("plain", server.addr, Some(server.key)))?;
+    client.set_profile(make_profile("plain", plain.addr, Some(plain.key)))?;
     wait_state(&mut state, |s| s.is_online()).await?;
     assert_eq!(
         client.request(b"plain".to_vec(), Priority::Normal).await?,
         b"plain"
     );
+
+    // A plain client cannot complete the Noise handshake a normal server expects.
+    let noise = start_server(ServerOpts::default()).await?;
+    let client = plain_client()?;
+    let mut state = client.state();
+    client.set_profile(make_profile("noise", noise.addr, Some(noise.key)))?;
+    wait_state(&mut state, |s| {
+        matches!(s, TransportState::Reconnecting { .. })
+    })
+    .await?;
+    assert!(!client.current_state().is_online());
     Ok(())
 }
