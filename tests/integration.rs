@@ -351,6 +351,25 @@ fn make_profile(id: &str, addr: SocketAddr, server_key: Option<PublicKey>) -> Se
     }
 }
 
+fn client_with(config: ClientConfig) -> TransportClient {
+    TransportClient::new(
+        config,
+        Arc::new(TestClientAuth::new(None)),
+        Arc::new(MemoryKeyStore::new()),
+    )
+}
+
+/// Set the profile and wait until the client is online; the state receiver stays usable.
+async fn online(
+    client: &TransportClient,
+    profile: ServerProfile,
+) -> Result<watch::Receiver<TransportState>, Box<dyn std::error::Error + Send + Sync>> {
+    let mut state = client.state();
+    client.set_profile(profile)?;
+    wait_state(&mut state, |s| s.is_online()).await?;
+    Ok(state)
+}
+
 async fn wait_state(
     rx: &mut watch::Receiver<TransportState>,
     pred: impl Fn(&TransportState) -> bool,
@@ -1022,11 +1041,7 @@ async fn broken_stream_is_not_reported_as_complete()
     // A one-item buffer is full when the connection drops.
     let mut config = default_client_config()?;
     config.event_capacity = 1;
-    let client = TransportClient::new(
-        config,
-        Arc::new(TestClientAuth::new(None)),
-        Arc::new(MemoryKeyStore::new()),
-    );
+    let client = client_with(config);
     let mut state_rx = client.state();
     client.set_profile(make_profile("prof_broken", server.addr, Some(server.key)))?;
     wait_state(&mut state_rx, |s| s.is_online()).await?;
@@ -1080,11 +1095,7 @@ async fn returns_to_local_endpoint_without_network_change()
 
     let mut config = default_client_config()?;
     config.upgrade_interval = Duration::from_millis(300);
-    let client = TransportClient::new(
-        config,
-        Arc::new(TestClientAuth::new(None)),
-        Arc::new(MemoryKeyStore::new()),
-    );
+    let client = client_with(config);
     let mut state_rx = client.state();
     client.network_changed(NetworkHint::Wifi {
         ssid: Some("Home".into()),
@@ -1126,11 +1137,7 @@ async fn forcing_an_endpoint_moves_the_connection_there()
     let keypair = Keypair::generate()?;
     let a = start_server_with_key(keypair.clone(), ServerOpts::default()).await?;
     let b = start_server_with_key(keypair, ServerOpts::default()).await?;
-    let client = TransportClient::new(
-        default_client_config()?,
-        Arc::new(TestClientAuth::new(None)),
-        Arc::new(MemoryKeyStore::new()),
-    );
+    let client = client_with(default_client_config()?);
     let mut state = client.state();
     client.set_profile(ServerProfile {
         id: "force".into(),
@@ -1162,11 +1169,7 @@ async fn reconnect_now_skips_the_backoff() -> Result<(), Box<dyn std::error::Err
     let keypair = Keypair::generate()?;
     let mut config = default_client_config()?;
     config.backoff = Arc::new(ConstantBackoff::new(Duration::from_secs(60)));
-    let client = TransportClient::new(
-        config,
-        Arc::new(TestClientAuth::new(None)),
-        Arc::new(MemoryKeyStore::new()),
-    );
+    let client = client_with(config);
     let mut state = client.state();
     client.set_profile(make_profile("now", addr, Some(keypair.public)))?;
     wait_state(&mut state, |s| {
@@ -1216,14 +1219,8 @@ async fn a_request_over_the_server_limit_is_refused_as_too_large()
         ..Default::default()
     })
     .await?;
-    let client = TransportClient::new(
-        default_client_config()?,
-        Arc::new(TestClientAuth::new(None)),
-        Arc::new(MemoryKeyStore::new()),
-    );
-    let mut state = client.state();
-    client.set_profile(make_profile("big", server.addr, Some(server.key)))?;
-    wait_state(&mut state, |s| s.is_online()).await?;
+    let client = client_with(default_client_config()?);
+    online(&client, make_profile("big", server.addr, Some(server.key))).await?;
 
     let refused = client.request(vec![7; 4096], Priority::Normal).await;
     assert!(
@@ -1241,11 +1238,7 @@ async fn a_request_over_the_server_limit_is_refused_as_too_large()
 fn plain_client() -> Result<TransportClient, TransportError> {
     let mut config = default_client_config()?;
     config.insecure_plain = true;
-    Ok(TransportClient::new(
-        config,
-        Arc::new(TestClientAuth::new(None)),
-        Arc::new(MemoryKeyStore::new()),
-    ))
+    Ok(client_with(config))
 }
 
 #[cfg(feature = "insecure-plain")]
@@ -1258,9 +1251,7 @@ async fn the_plain_test_channel_skips_noise_on_both_sides()
     })
     .await?;
     let client = plain_client()?;
-    let mut state = client.state();
-    client.set_profile(make_profile("plain", plain.addr, Some(plain.key)))?;
-    wait_state(&mut state, |s| s.is_online()).await?;
+    online(&client, make_profile("plain", plain.addr, Some(plain.key))).await?;
     assert_eq!(
         client.request(b"plain".to_vec(), Priority::Normal).await?,
         b"plain"
@@ -1285,14 +1276,12 @@ async fn an_item_over_the_client_limit_ends_the_stream_as_too_large()
     let server = start_server(ServerOpts::default()).await?;
     let mut config = default_client_config()?;
     config.max_message_size = 64 * 1024;
-    let client = TransportClient::new(
-        config,
-        Arc::new(TestClientAuth::new(None)),
-        Arc::new(MemoryKeyStore::new()),
-    );
-    let mut state = client.state();
-    client.set_profile(make_profile("limit", server.addr, Some(server.key)))?;
-    wait_state(&mut state, |s| s.is_online()).await?;
+    let client = client_with(config);
+    online(
+        &client,
+        make_profile("limit", server.addr, Some(server.key)),
+    )
+    .await?;
 
     // The server streams one 1 MiB item.
     let mut stream = client.request_stream(b"stream:1".to_vec(), Priority::Stream);
@@ -1316,14 +1305,8 @@ async fn a_profile_without_a_key_keeps_the_pinned_one()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let server = start_server(ServerOpts::default()).await?;
     let addr = server.addr;
-    let client = TransportClient::new(
-        default_client_config()?,
-        Arc::new(TestClientAuth::new(None)),
-        Arc::new(MemoryKeyStore::new()),
-    );
-    let mut state = client.state();
-    client.set_profile(make_profile("pin", addr, Some(server.key)))?;
-    wait_state(&mut state, |s| s.is_online()).await?;
+    let client = client_with(default_client_config()?);
+    let mut state = online(&client, make_profile("pin", addr, Some(server.key))).await?;
     client.set_profile(make_profile("pin", addr, None))?;
     assert!(client.current_state().is_online());
 
