@@ -2,13 +2,13 @@
 
 use super::Shared;
 use super::conn::ClientConn;
-use super::dial::{DialError, Dialed, dial};
+use super::cycle::{CycleResult, Report, run_cycle};
+use super::dial::{DialError, Dialed};
 use super::profile::{
     Endpoint, EndpointId, EndpointKind, NetworkHint, ServerProfile, ssid_matches,
 };
 use super::state::{ConnectionEvent, TransportState};
 use crate::connection::ConnectionId;
-use crate::crypto::{PublicKey, load_or_create_device_key};
 use crate::error::TransportError;
 use crate::frame::CloseReason;
 use crate::runtime::{BoxFuture, Duration, Instant, sleep_until, spawn_detached};
@@ -43,14 +43,6 @@ enum Mode {
     Offline,
     Terminal(Terminal),
 }
-
-#[derive(Clone)]
-enum Report {
-    Connecting,
-    Switching { from: EndpointId },
-}
-
-type CycleResult = Result<(Endpoint, Dialed), DialError>;
 
 struct DialTask {
     switch: bool,
@@ -482,45 +474,6 @@ fn local_unreachable(active: &Endpoint, hint: &NetworkHint) -> bool {
         }
         NetworkHint::Wifi { ssid: None } | NetworkHint::Ethernet => false,
     }
-}
-
-async fn run_cycle(
-    shared: Arc<Shared>,
-    candidates: Vec<Endpoint>,
-    pinned: Option<PublicKey>,
-    profile_id: String,
-    report: Report,
-) -> CycleResult {
-    let device = load_or_create_device_key(shared.keys.as_ref(), &profile_id)?;
-    let mut last = TransportError::ConnectionFailed("no endpoints".into());
-    for endpoint in candidates {
-        shared.set_state(match &report {
-            Report::Connecting => TransportState::Connecting {
-                endpoint: endpoint.id.clone(),
-            },
-            Report::Switching { from } => TransportState::Switching {
-                from: from.clone(),
-                to: endpoint.id.clone(),
-            },
-        });
-        match dial(
-            &endpoint,
-            pinned,
-            &device,
-            &shared.config,
-            shared.auth.as_ref(),
-        )
-        .await
-        {
-            Ok(dialed) => return Ok((endpoint, dialed)),
-            Err(DialError::Transient(e)) => {
-                tracing::debug!(endpoint = %endpoint.id, error = %e, "endpoint failed");
-                last = e;
-            }
-            Err(terminal) => return Err(terminal),
-        }
-    }
-    Err(DialError::Transient(last))
 }
 
 async fn next_dial(dial: &mut Option<DialTask>) -> CycleResult {

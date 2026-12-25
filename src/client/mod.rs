@@ -3,6 +3,7 @@
 pub mod backoff;
 mod config;
 mod conn;
+mod cycle;
 mod dial;
 mod events;
 mod profile;
