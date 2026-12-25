@@ -25,34 +25,34 @@ insecure-plain = ["ws"]
 # Dependencies
 # ---------------------------------------------------------------------------
 [dependencies]
-tokio-util = "0.7.19"
-serde = { version = "1.0.229", features = ["derive"] }
-parking_lot = "0.12.5"
-thiserror = "2.0.19"
-tracing = "0.1.44"
-async-trait = "0.1.91"
-url = "2.5.8"
+tokio-util = "0.7.20"
+serde = { version = "1.0.230", features = ["derive"] }
+parking_lot = "0.13.0"
+thiserror = "2.0.24"
+tracing = "0.1.45"
+async-trait = "0.1.92"
+url = "2.5.9"
 
-futures-util = { version = "0.3.33", features = ["sink"], optional = true }
+futures-util = { version = "0.3.34", features = ["sink"], optional = true }
 
 pv_link_core = { git = "https://github.com/pavver/pv_link_core", branch = "main" }
-zeroize = { version = "1.9.0", optional = true }
+zeroize = { version = "1.9.2", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-tokio = { version = "1.53.1", features = ["sync", "macros", "time", "rt"] }
+tokio = { version = "1.55.0", features = ["sync", "macros", "time", "rt"] }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-native-roots"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-tokio = { version = "1.53.1", features = ["sync", "macros"] }
+tokio = { version = "1.55.0", features = ["sync", "macros"] }
 getrandom = { version = "0.4", features = ["wasm_js"] }
-gloo-net = { version = "0.7.0", features = ["websocket"], optional = true }
-wasm-bindgen-futures = "0.4.42"
-gloo-timers = { version = "0.3.0", features = ["futures"] }
+gloo-net = { version = "0.8.0", features = ["websocket"], optional = true }
+wasm-bindgen-futures = "0.4.81"
+gloo-timers = { version = "0.4.1", features = ["futures"] }
 web-time = "1.1.0"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-tokio = { version = "1.53.1", features = ["full", "test-util"] }
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tokio = { version = "1.55.0", features = ["full", "test-util"] }
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
 [[test]]
 name = "integration"
