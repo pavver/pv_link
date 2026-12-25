@@ -1,7 +1,7 @@
 use crate::connection::{CloseInfo, ConnectionId, Core, Inbound};
 use crate::crypto::PublicKey;
 use crate::error::TransportError;
-use crate::frame::{ChunkKind, CloseReason, ErrorCode, Priority};
+use crate::frame::{ChunkKind, CloseReason, ErrorCode, Message, Priority};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -146,12 +146,12 @@ impl IncomingReceiver {
     pub async fn recv(&mut self) -> Option<Incoming> {
         loop {
             match self.rx.recv().await? {
-                Inbound::Message {
+                Inbound::Message(Message {
                     kind,
                     priority,
                     id,
                     payload,
-                } => match kind {
+                }) => match kind {
                     ChunkKind::Request if id != 0 => {
                         self.handle.inflight.lock().insert(id, priority);
                         return Some(Incoming::Request {

@@ -5,11 +5,11 @@
 //! waiting senders wake when a chunk left their level or the mux closed.
 
 use crate::error::TransportError;
+use crate::frame::Message;
 use crate::frame::{ChunkKind, Priority};
-use crate::runtime::Instant;
+use crate::runtime::Clock;
 use parking_lot::Mutex;
-use pv_link_core::Timestamp;
-use pv_link_core::mux::{Message, Push};
+use pv_link_core::mux::Push;
 use std::pin::pin;
 use tokio::sync::Notify;
 
@@ -18,8 +18,8 @@ pub(crate) struct Mux {
     inner: Mutex<pv_link_core::mux::Mux>,
     writer_wake: Notify,
     space: Notify,
-    /// The origin of the timestamps handed to the core.
-    origin: Instant,
+    /// The connection's clock, for the timestamps handed to the core.
+    clock: Clock,
 }
 
 impl Mux {
@@ -28,6 +28,7 @@ impl Mux {
         capacity: usize,
         max_message_size: usize,
         window: usize,
+        clock: Clock,
     ) -> Self {
         Self {
             inner: Mutex::new(pv_link_core::mux::Mux::new(
@@ -38,13 +39,8 @@ impl Mux {
             )),
             writer_wake: Notify::new(),
             space: Notify::new(),
-            origin: Instant::now(),
+            clock,
         }
-    }
-
-    fn now(&self) -> Timestamp {
-        let micros = self.origin.elapsed().as_micros();
-        Timestamp::from_micros(u64::try_from(micros).unwrap_or(u64::MAX))
     }
 
     /// Run `op` on the core mux, then wake the writer.
@@ -122,13 +118,13 @@ impl Mux {
 
     /// The peer acknowledged `len` payload bytes of flow controlled chunks.
     pub(crate) fn release(&self, len: u32) -> Result<(), TransportError> {
-        let now = self.now();
+        let now = self.clock.now();
         Ok(self.then_wake_writer(|mux| mux.release(len, now))?)
     }
 
     /// Next plaintext chunk to write: control frames, then `WindowUpdate`, then WFQ over levels.
     pub(crate) fn next_chunk(&self) -> Option<Vec<u8>> {
-        let now = self.now();
+        let now = self.clock.now();
         let chunk = self.inner.lock().next_chunk(now)?;
         self.space.notify_waiters();
         Some(chunk)
@@ -167,7 +163,7 @@ mod tests {
 
     #[tokio::test]
     async fn send_waits_for_space() -> Result<(), TransportError> {
-        let mux = std::sync::Arc::new(Mux::new(4, 2, 1 << 20, 0));
+        let mux = std::sync::Arc::new(Mux::new(4, 2, 1 << 20, 0, Clock::start()));
         mux.send(ChunkKind::Event, Priority::Normal, 0, vec![0; 8])
             .await?;
         let waiter = {
@@ -189,7 +185,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_fails_waiting_senders() -> Result<(), TransportError> {
-        let mux = std::sync::Arc::new(Mux::new(4, 1, 1 << 20, 0));
+        let mux = std::sync::Arc::new(Mux::new(4, 1, 1 << 20, 0, Clock::start()));
         mux.send(ChunkKind::Event, Priority::Normal, 0, vec![0; 4])
             .await?;
         let waiter = {

@@ -108,3 +108,31 @@ where
     #[cfg(target_arch = "wasm32")]
     spawn(f);
 }
+
+/// The clock of one connection: the runtime's `Instant` as the core's `Timestamp`,
+/// counted from the moment the connection started.
+#[cfg(feature = "ws")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Clock {
+    origin: Instant,
+}
+
+#[cfg(feature = "ws")]
+impl Clock {
+    pub(crate) fn start() -> Self {
+        Self {
+            origin: Instant::now(),
+        }
+    }
+
+    /// Now, saturating at the largest timestamp.
+    pub(crate) fn now(&self) -> pv_link_core::Timestamp {
+        let micros = self.origin.elapsed().as_micros();
+        pv_link_core::Timestamp::from_micros(u64::try_from(micros).unwrap_or(u64::MAX))
+    }
+
+    /// The runtime instant of a timestamp of this clock.
+    pub(crate) fn instant(&self, at: pv_link_core::Timestamp) -> Instant {
+        self.origin + Duration::from_micros(at.as_micros())
+    }
+}

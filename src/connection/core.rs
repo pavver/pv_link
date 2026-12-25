@@ -4,13 +4,14 @@ use super::cipher::{RxCipher, TxCipher};
 use super::{ConnectionId, ConnectionLimits};
 use crate::error::TransportError;
 use crate::frame::{
-    Assembled, ChunkHeader, ChunkKind, CloseReason, Priority, Reassembler, encode_chunk,
+    Assembled, ChunkHeader, ChunkKind, CloseReason, Message, Priority, Reassembler, encode_chunk,
 };
 use crate::link::{Link, LinkMessage};
 use crate::mux::Mux;
-use crate::runtime::{Duration, Instant, sleep, sleep_until, spawn_detached};
+use crate::runtime::{Clock, Duration, sleep, sleep_until, spawn_detached};
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
+use pv_link_core::Timestamp;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{mpsc, watch};
@@ -19,17 +20,8 @@ use tokio_util::sync::CancellationToken;
 /// A complete inbound logical message (Ping / Pong / Close are handled by the core).
 #[derive(Debug)]
 pub(crate) enum Inbound {
-    Message {
-        kind: ChunkKind,
-        #[cfg(feature = "server")]
-        priority: Priority,
-        id: u32,
-        payload: Vec<u8>,
-    },
-    TooLarge {
-        kind: ChunkKind,
-        id: u32,
-    },
+    Message(Message),
+    TooLarge { kind: ChunkKind, id: u32 },
 }
 
 /// Why and by whom a connection was closed.
@@ -47,7 +39,7 @@ pub(crate) struct Core {
     closed: CancellationToken,
     close_info: Mutex<Option<CloseInfo>>,
     rtt: watch::Sender<Option<Duration>>,
-    start: Instant,
+    clock: Clock,
     last_rx_ms: AtomicU64,
     rx_count: AtomicU64,
     limits: ConnectionLimits,
@@ -63,6 +55,7 @@ impl Core {
         id: ConnectionId,
     ) -> (Arc<Core>, mpsc::Receiver<Inbound>) {
         let (rtt, _) = watch::channel(None);
+        let clock = Clock::start();
         let core = Arc::new(Core {
             id,
             mux: Mux::new(
@@ -70,11 +63,12 @@ impl Core {
                 limits.queue_capacity,
                 limits.max_message_size,
                 limits.flow_window,
+                clock,
             ),
             closed: CancellationToken::new(),
             close_info: Mutex::new(None),
             rtt,
-            start: Instant::now(),
+            clock,
             last_rx_ms: AtomicU64::new(0),
             rx_count: AtomicU64::new(0),
             limits,
@@ -186,7 +180,7 @@ impl Core {
     }
 
     fn now_ms(&self) -> u64 {
-        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
+        self.clock.now().as_micros() / 1000
     }
 
     fn touch_rx(&self) {
@@ -352,20 +346,7 @@ fn handle_chunk(
                 core.mux.record_received(payload.len());
             }
             match reassembler.feed(header, payload)? {
-                Some(Assembled::Message {
-                    kind,
-                    #[cfg(feature = "server")]
-                    priority,
-                    id,
-                    payload,
-                    ..
-                }) => Some(Inbound::Message {
-                    kind,
-                    #[cfg(feature = "server")]
-                    priority,
-                    id,
-                    payload,
-                }),
+                Some(Assembled::Message(msg)) => Some(Inbound::Message(msg)),
                 Some(Assembled::TooLarge { kind, id, .. }) => Some(Inbound::TooLarge { kind, id }),
                 None => None,
             }
@@ -379,7 +360,8 @@ async fn heartbeat(core: Arc<Core>) {
     loop {
         let seen = core.rx_count();
         let last_ms = core.last_rx_ms.load(Ordering::Relaxed);
-        let deadline = core.start + Duration::from_millis(last_ms) + interval;
+        let last = Timestamp::from_micros(last_ms.saturating_mul(1000));
+        let deadline = core.clock.instant(last) + interval;
         tokio::select! {
             _ = sleep_until(deadline) => {}
             _ = core.closed.cancelled() => return,

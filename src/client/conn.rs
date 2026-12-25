@@ -5,7 +5,7 @@ use super::profile::Endpoint;
 use super::unclaimed;
 use crate::connection::{CloseInfo, ConnectionId, Core, Inbound};
 use crate::error::TransportError;
-use crate::frame::{ChunkKind, CloseReason, ErrorCode, Priority};
+use crate::frame::{ChunkKind, CloseReason, ErrorCode, Message, Priority};
 use crate::runtime::{Duration, Instant, sleep_until, spawn_detached};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -256,9 +256,9 @@ async fn dispatch(
     let max = conn.core.limits().max_message_size;
     while let Some(msg) = inbound.recv().await {
         match msg {
-            Inbound::Message {
+            Inbound::Message(Message {
                 kind, id, payload, ..
-            } => on_message(&conn, &events, kind, id, payload, max).await,
+            }) => on_message(&conn, &events, kind, id, payload, max).await,
             Inbound::TooLarge { kind, id } => {
                 tracing::debug!(connection = %conn.id(), ?kind, id, "dropping oversized message");
                 if kind != ChunkKind::Event
