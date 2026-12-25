@@ -127,8 +127,7 @@ impl Clock {
 
     /// Now, saturating at the largest timestamp.
     pub(crate) fn now(&self) -> pv_link_core::Timestamp {
-        let micros = self.origin.elapsed().as_micros();
-        pv_link_core::Timestamp::from_micros(u64::try_from(micros).unwrap_or(u64::MAX))
+        pv_link_core::Timestamp::from_duration(self.origin.elapsed())
     }
 
     /// The runtime instant of a timestamp of this clock.

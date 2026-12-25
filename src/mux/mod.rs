@@ -1,15 +1,15 @@
 //! The outgoing multiplexer of a connection, shared by its senders and its writer task.
 //!
 //! Order, chunking and the flow window are `pv_link_core::mux`; this wrapper adds the lock,
-//! the clock and the wakeups: the writer wakes when there may be something new to send,
-//! waiting senders wake when a chunk left their level or the mux closed.
+//! the clock and the wakeups the core asks for: the writer wakes after each change to the
+//! mux, waiting senders when a data chunk left or the mux closed.
 
 use crate::error::TransportError;
 use crate::frame::Message;
 use crate::frame::{ChunkKind, Priority};
 use crate::runtime::Clock;
 use parking_lot::Mutex;
-use pv_link_core::mux::Push;
+use pv_link_core::mux::{Chunk, Push};
 use std::pin::pin;
 use tokio::sync::Notify;
 
@@ -43,15 +43,12 @@ impl Mux {
         }
     }
 
-    /// Run `op` on the core mux, then wake the writer.
-    fn then_wake_writer<T>(&self, op: impl FnOnce(&mut pv_link_core::mux::Mux) -> T) -> T {
-        let out = op(&mut self.inner.lock());
-        self.writer_wake.notify_one();
-        out
-    }
-
     fn push(&self, msg: Message) -> Result<Push, TransportError> {
-        Ok(self.then_wake_writer(|mux| mux.push(msg))?)
+        let push = self.inner.lock().push(msg)?;
+        if push == Push::Queued {
+            self.writer_wake.notify_one();
+        }
+        Ok(push)
     }
 
     /// Queue a data message, waiting for room in its level (backpressure).
@@ -107,27 +104,35 @@ impl Mux {
         id: u32,
         payload: &[u8],
     ) -> Result<(), TransportError> {
-        Ok(self.then_wake_writer(|mux| mux.send_control(kind, id, payload))?)
+        self.inner.lock().send_control(kind, id, payload)?;
+        self.writer_wake.notify_one();
+        Ok(())
     }
 
     /// Account `len` received payload bytes of a flow controlled chunk; they are acknowledged
     /// with the next `WindowUpdate`.
     pub(crate) fn record_received(&self, len: usize) {
-        self.then_wake_writer(|mux| mux.record_received(len));
+        if self.inner.lock().record_received(len) {
+            self.writer_wake.notify_one();
+        }
     }
 
     /// The peer acknowledged `len` payload bytes of flow controlled chunks.
     pub(crate) fn release(&self, len: u32) -> Result<(), TransportError> {
         let now = self.clock.now();
-        Ok(self.then_wake_writer(|mux| mux.release(len, now))?)
+        self.inner.lock().release(len, now)?;
+        self.writer_wake.notify_one();
+        Ok(())
     }
 
     /// Next plaintext chunk to write: control frames, then `WindowUpdate`, then WFQ over levels.
     pub(crate) fn next_chunk(&self) -> Option<Vec<u8>> {
         let now = self.clock.now();
         let chunk = self.inner.lock().next_chunk(now)?;
-        self.space.notify_waiters();
-        Some(chunk)
+        if let Chunk::Data(_) = chunk {
+            self.space.notify_waiters();
+        }
+        Some(chunk.into_bytes())
     }
 
     /// Future completing when the writer may have something new to send.
@@ -137,7 +142,8 @@ impl Mux {
 
     /// Stop accepting data; queued data is still delivered.
     pub(crate) fn begin_close(&self) {
-        self.then_wake_writer(pv_link_core::mux::Mux::begin_close);
+        self.inner.lock().begin_close();
+        self.writer_wake.notify_one();
         self.space.notify_waiters();
     }
 
@@ -152,7 +158,8 @@ impl Mux {
 
     /// Drop everything and fail all waiting senders.
     pub(crate) fn shutdown(&self) {
-        self.then_wake_writer(pv_link_core::mux::Mux::shutdown);
+        self.inner.lock().shutdown();
+        self.writer_wake.notify_one();
         self.space.notify_waiters();
     }
 }

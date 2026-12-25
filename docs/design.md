@@ -14,7 +14,9 @@
 NotifiApp зараз не використовується: його перехід на pv_link відкладено, сумісність на дроті з ним не потрібна.
 Головна перевірка, що нічого не зламалося, — тести, перенесені з `notifiapp-transport` разом з кодом.
 
-## 2. Що є зараз
+## 2. Що було до перенесення
+
+Стан `notifiapp-transport` до кроку 1. Кадри, Noise і ключі вже в ядрі (крок 1), mux теж (крок 2).
 
 | Модуль | Від чого залежить | Висновок |
 | :--- | :--- | :--- |
@@ -38,7 +40,7 @@ NotifiApp зараз не використовується: його перех�
 
 | Репозиторій | Що в ньому |
 | :--- | :--- |
-| [pv_link_core](https://github.com/pavver/pv_link_core) | no_std + alloc, без вводу-виводу: кадри, збирання, Noise, ключі; далі mux, `Setup`, `Session` |
+| [pv_link_core](https://github.com/pavver/pv_link_core) | no_std + alloc, без вводу-виводу: кадри, збирання, mux, Noise, ключі; далі `Setup`, `Session` |
 | [pv_link](https://github.com/pavver/pv_link) | адаптери: `native` (tokio, клієнт і сервер), `browser` (wasm), `esp` (ESP-IDF) |
 | `pv_iot_protocol` (є) | шар команд: базові команди всіх пристроїв, пересилання команд типу, версії (§11) |
 | `power-monitor-api` (новий) | команди саме power-monitor: прошивка, застосунок, веб |
