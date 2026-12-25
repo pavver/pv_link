@@ -2,16 +2,15 @@
 
 use super::config::ClientConfig;
 use super::profile::{Endpoint, EndpointKind};
-use crate::auth::{ClientAuth, client_code, server_code};
-use crate::connection::setup::{
-    PROTOCOL_ACCEPTED, PROTOCOL_REJECTED, abandon, noise_initiator, recv_auth, recv_text,
-    send_auth, send_text,
-};
+use crate::auth::ClientAuth;
+use crate::connection::setup::{abandon, receive};
 use crate::connection::{ConnectionId, Core, Inbound, RxCipher, TxCipher};
 use crate::crypto::{Keypair, PublicKey};
 use crate::error::TransportError;
 use crate::link::{self, Link};
 use crate::runtime::timeout;
+use futures_util::SinkExt;
+use pv_link_core::setup::{ClientNext, ClientSetup, SetupError};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -82,6 +81,23 @@ pub(crate) async fn dial(
     Err(error)
 }
 
+impl From<SetupError> for DialError {
+    /// Version, key and authorization failures stop the client; anything else is retried.
+    fn from(error: SetupError) -> Self {
+        match TransportError::from(error) {
+            TransportError::VersionMismatch { client, server } => {
+                Self::VersionMismatch { client, server }
+            }
+            TransportError::ServerKeyMismatch { expected, actual } => {
+                Self::ServerKeyMismatch { expected, actual }
+            }
+            TransportError::Unauthorized => Self::Unauthorized,
+            other => Self::Transient(other),
+        }
+    }
+}
+
+/// Run the core's client setup over the link, asking the auth hook when it is needed.
 async fn handshake<L: Link>(
     link: &mut L,
     pinned: Option<PublicKey>,
@@ -89,70 +105,82 @@ async fn handshake<L: Link>(
     config: &ClientConfig,
     auth: &dyn ClientAuth,
 ) -> Result<(PublicKey, Vec<u8>, TxCipher, RxCipher), DialError> {
-    // 1. Version exchange.
-    send_text(
-        link,
-        format!("{} {}", config.protocol_name, config.protocol_version),
-    )
-    .await?;
-    let reply = recv_text(link).await?;
-    if reply.trim() != PROTOCOL_ACCEPTED {
-        if let Some(server) = reply.strip_prefix(PROTOCOL_REJECTED) {
-            return Err(DialError::VersionMismatch {
-                client: config.protocol_version.clone(),
-                server: server.trim().to_string(),
-            });
-        }
-        return Err(TransportError::HandshakeFailed(format!("unexpected reply {reply:?}")).into());
-    }
-
-    // 2. Noise XX with the persistent device key.
+    let name = &config.protocol_name;
+    let setup = ClientSetup::new(
+        name,
+        &config.protocol_version,
+        device,
+        pinned,
+        config.chunk_size,
+    );
     #[cfg(feature = "insecure-plain")]
-    let (server_key, mut tx, mut rx) = if config.insecure_plain {
-        crate::connection::setup::plain_exchange(link, device, true).await?
+    let setup = if config.insecure_plain {
+        setup.insecure_plain()
     } else {
-        noise_initiator(link, device).await?
+        setup
     };
-    #[cfg(not(feature = "insecure-plain"))]
-    let (server_key, mut tx, mut rx) = noise_initiator(link, device).await?;
-
-    // 3. Server key pinning (TOFU when nothing is pinned yet).
-    if let Some(expected) = pinned
-        && expected != server_key
-    {
-        return Err(DialError::ServerKeyMismatch {
-            expected: expected.fingerprint(),
-            actual: server_key.fingerprint(),
-        });
-    }
-
-    // 4. Authentication.
-    let chunk = config.chunk_size;
-    send_auth(
-        link,
-        &mut tx,
-        client_code::HELLO,
-        &auth.hello().await,
-        chunk,
-    )
-    .await?;
-    let (mut code, mut body) = recv_auth(link, &mut rx).await?;
-    if code == server_code::CREDENTIALS_REQUIRED {
-        let Some(credentials) = auth.credentials().await else {
-            return Err(DialError::Unauthorized);
+    let mut setup = setup;
+    loop {
+        let step = match setup.next_step() {
+            Ok(ClientNext::Send(message)) => {
+                link.send(message).await?;
+                Ok(())
+            }
+            Ok(ClientNext::Receive) => setup.on_message(receive(link).await?),
+            Ok(ClientNext::Hello) => setup.hello(&auth.hello().await),
+            Ok(ClientNext::Credentials) => setup.credentials(auth.credentials().await.as_deref()),
+            Ok(ClientNext::Done(done)) => {
+                auth.on_accepted(&done.payload).await;
+                return Ok((done.peer_key, done.payload, done.tx, done.rx));
+            }
+            Err(error) => Err(error),
         };
-        send_auth(link, &mut tx, client_code::CREDENTIALS, &credentials, chunk).await?;
-        (code, body) = recv_auth(link, &mut rx).await?;
+        if let Err(error) = step {
+            if let SetupError::Rejected { reason } = &error {
+                auth.on_rejected(reason).await;
+            }
+            return Err(error.into());
+        }
     }
-    match code {
-        server_code::ACCEPTED => {
-            auth.on_accepted(&body).await;
-            Ok((server_key, body, tx, rx))
-        }
-        server_code::REJECTED => {
-            auth.on_rejected(&body).await;
-            Err(DialError::Unauthorized)
-        }
-        other => Err(TransportError::Protocol(format!("unexpected auth code {other}")).into()),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_failed_link_is_worth_another_try() {
+        let failed = SetupError::Failed(pv_link_core::Error::Closed);
+        assert_eq!(
+            DialError::from(failed),
+            DialError::Transient(TransportError::ConnectionLost)
+        );
+        let mismatch = SetupError::VersionMismatch {
+            client: "1".into(),
+            server: "2".into(),
+        };
+        assert_eq!(
+            DialError::from(mismatch),
+            DialError::VersionMismatch {
+                client: "1".into(),
+                server: "2".into(),
+            }
+        );
+        let key = pv_link_core::Keypair::generate().expect("test key").public;
+        let pin = SetupError::ServerKeyMismatch {
+            expected: key,
+            actual: key,
+        };
+        assert_eq!(
+            DialError::from(pin),
+            DialError::ServerKeyMismatch {
+                expected: key.fingerprint(),
+                actual: key.fingerprint(),
+            }
+        );
+        assert_eq!(
+            DialError::from(SetupError::NoCredentials),
+            DialError::Unauthorized
+        );
     }
 }

@@ -16,12 +16,7 @@ pub(crate) use native::connect;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use wasm::connect;
 
-/// One WebSocket message as seen by the transport.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum LinkMessage {
-    Text(String),
-    Binary(Vec<u8>),
-}
+pub(crate) use pv_link_core::link::LinkMessage;
 
 /// Bidirectional message link. The stream ends when the socket is closed.
 pub(crate) trait Link:

@@ -6,17 +6,15 @@ mod handle;
 pub use config::ServerConfig;
 pub use handle::{ConnectionHandle, Incoming, IncomingReceiver};
 
-use crate::auth::{AuthDecision, ServerAuth, client_code, server_code};
-use crate::connection::setup::{
-    PROTOCOL_ACCEPTED, PROTOCOL_REJECTED, abandon, noise_responder, recv_auth, recv_text,
-    send_auth, send_text,
-};
+use crate::auth::ServerAuth;
+use crate::connection::setup::{abandon, receive};
 use crate::connection::{ConnectionId, Core, RxCipher, TxCipher};
 use crate::crypto::PublicKey;
 use crate::error::TransportError;
 use crate::link::{Link, TungsteniteLink};
-use futures_util::{Sink, Stream};
+use futures_util::{Sink, SinkExt, Stream};
 use parking_lot::Mutex;
+use pv_link_core::setup::{ServerNext, ServerSetup, SetupError};
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::sync::Arc;
@@ -85,86 +83,46 @@ where
     })
 }
 
+/// Run the core's server setup over the link, asking the auth hook when it is needed.
 async fn handshake<L: Link>(
     link: &mut L,
     config: &ServerConfig,
     auth: &dyn ServerAuth,
 ) -> Result<(PublicKey, Vec<u8>, TxCipher, RxCipher), TransportError> {
-    // 1. Version exchange.
-    let hello = recv_text(link).await?;
-    let (name, version) = hello.split_once(' ').unwrap_or((hello.as_str(), ""));
-    let version = version.trim();
-    if name != config.protocol_name || version != config.protocol_version {
-        send_text(
-            link,
-            format!("{PROTOCOL_REJECTED} {}", config.protocol_version),
-        )
-        .await?;
-        return Err(TransportError::VersionMismatch {
-            client: version.to_string(),
-            server: config.protocol_version.clone(),
-        });
-    }
-    send_text(link, PROTOCOL_ACCEPTED.to_string()).await?;
-
-    // 2. Noise XX.
+    let (name, version) = (&config.protocol_name, &config.protocol_version);
+    let setup = ServerSetup::new(name, version, &config.server_key, config.chunk_size);
     #[cfg(feature = "insecure-plain")]
-    let (peer_key, mut tx, mut rx) = if config.insecure_plain {
-        crate::connection::setup::plain_exchange(link, &config.server_key, false).await?
+    let setup = if config.insecure_plain {
+        setup.insecure_plain()
     } else {
-        noise_responder(link, &config.server_key).await?
+        setup
     };
-    #[cfg(not(feature = "insecure-plain"))]
-    let (peer_key, mut tx, mut rx) = noise_responder(link, &config.server_key).await?;
-
-    // 3. Authentication.
-    let (code, hello) = recv_auth(link, &mut rx).await?;
-    if code != client_code::HELLO {
-        return Err(TransportError::Protocol("expected auth hello".into()));
-    }
-    let mut decision = auth.on_hello(&peer_key, &hello).await;
-    if decision == AuthDecision::CredentialsRequired {
-        send_auth(
-            link,
-            &mut tx,
-            server_code::CREDENTIALS_REQUIRED,
-            &[],
-            config.chunk_size,
-        )
-        .await?;
-        let (code, credentials) = recv_auth(link, &mut rx).await?;
-        if code != client_code::CREDENTIALS {
-            return Err(TransportError::Protocol("expected credentials".into()));
-        }
-        decision = match auth.on_credentials(&peer_key, &credentials).await {
-            AuthDecision::CredentialsRequired => AuthDecision::Rejected { reason: Vec::new() },
-            other => other,
+    let mut setup = setup;
+    let mut peer = None;
+    loop {
+        let step = match setup.next_step() {
+            Ok(ServerNext::Send(message)) => {
+                link.send(message).await?;
+                Ok(())
+            }
+            Ok(ServerNext::Receive) => setup.on_message(receive(link).await?),
+            Ok(ServerNext::Hello { peer_key, payload }) => {
+                peer = Some(peer_key);
+                setup.decide(auth.on_hello(&peer_key, &payload).await)
+            }
+            Ok(ServerNext::Credentials { peer_key, payload }) => {
+                setup.decide(auth.on_credentials(&peer_key, &payload).await)
+            }
+            Ok(ServerNext::Done(done)) => {
+                return Ok((done.peer_key, done.payload, done.tx, done.rx));
+            }
+            Err(error) => Err(error),
         };
-    }
-    match decision {
-        AuthDecision::Accepted { payload } => {
-            send_auth(
-                link,
-                &mut tx,
-                server_code::ACCEPTED,
-                &payload,
-                config.chunk_size,
-            )
-            .await?;
-            Ok((peer_key, payload, tx, rx))
+        if let Err(error) = step {
+            if let (SetupError::Rejected { .. }, Some(peer)) = (&error, peer) {
+                tracing::debug!(peer = %peer, "authentication rejected");
+            }
+            return Err(error.into());
         }
-        AuthDecision::Rejected { reason } => {
-            send_auth(
-                link,
-                &mut tx,
-                server_code::REJECTED,
-                &reason,
-                config.chunk_size,
-            )
-            .await?;
-            tracing::debug!(peer = %peer_key, "authentication rejected");
-            Err(TransportError::Unauthorized)
-        }
-        AuthDecision::CredentialsRequired => Err(TransportError::Unauthorized),
     }
 }

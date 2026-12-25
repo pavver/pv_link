@@ -1,12 +1,11 @@
 //! Established connections shared by client and server.
 
-mod cipher;
 mod core;
 pub(crate) mod setup;
 
 pub use self::core::CloseInfo;
 pub(crate) use self::core::{Core, Inbound};
-pub(crate) use cipher::{RxCipher, TxCipher};
+pub(crate) use pv_link_core::crypto::{RxCipher, TxCipher};
 
 use crate::error::TransportError;
 use crate::frame::MAX_CHUNK_SIZE;

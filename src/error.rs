@@ -84,6 +84,23 @@ impl From<pv_link_core::Error> for TransportError {
     }
 }
 
+impl From<pv_link_core::setup::SetupError> for TransportError {
+    fn from(error: pv_link_core::setup::SetupError) -> Self {
+        use pv_link_core::setup::SetupError;
+        match error {
+            SetupError::VersionMismatch { client, server } => {
+                Self::VersionMismatch { client, server }
+            }
+            SetupError::ServerKeyMismatch { expected, actual } => Self::ServerKeyMismatch {
+                expected: expected.fingerprint(),
+                actual: actual.fingerprint(),
+            },
+            SetupError::Rejected { .. } | SetupError::NoCredentials => Self::Unauthorized,
+            SetupError::Failed(error) => error.into(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,6 +128,46 @@ mod tests {
         ];
         for (core, transport) in cases {
             assert_eq!(TransportError::from(core), transport);
+        }
+    }
+
+    #[test]
+    fn setup_errors_tell_callers_what_stopped_the_setup() {
+        use pv_link_core::setup::SetupError;
+        let expected = pv_link_core::Keypair::generate().expect("test key").public;
+        let actual = pv_link_core::Keypair::generate().expect("test key").public;
+        let cases = [
+            (
+                SetupError::VersionMismatch {
+                    client: "1".into(),
+                    server: "2".into(),
+                },
+                TransportError::VersionMismatch {
+                    client: "1".into(),
+                    server: "2".into(),
+                },
+            ),
+            (
+                SetupError::ServerKeyMismatch { expected, actual },
+                TransportError::ServerKeyMismatch {
+                    expected: expected.fingerprint(),
+                    actual: actual.fingerprint(),
+                },
+            ),
+            (
+                SetupError::Rejected {
+                    reason: b"no".to_vec(),
+                },
+                TransportError::Unauthorized,
+            ),
+            (SetupError::NoCredentials, TransportError::Unauthorized),
+            (
+                SetupError::Failed(pv_link_core::Error::Closed),
+                TransportError::ConnectionLost,
+            ),
+        ];
+        for (setup, transport) in cases {
+            assert_eq!(TransportError::from(setup), transport);
         }
     }
 }

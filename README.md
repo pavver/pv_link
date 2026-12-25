@@ -1,8 +1,8 @@
 # pv_link
 
 Byte transport between devices, clients and servers. It knows nothing about protocol types: requests,
-responses and events are opaque bytes. The protocol code itself (framing, reassembly, the outgoing mux, Noise XX) is the
-sans-IO core [pv_link_core](https://github.com/pavver/pv_link_core); this crate runs it.
+responses and events are opaque bytes. The protocol code itself (framing, reassembly, the outgoing mux,
+Noise XX, connection setup) is the sans-IO core [pv_link_core](https://github.com/pavver/pv_link_core); this crate runs it.
 
 ```text
 WebSocket (tokio-tungstenite / gloo-net)

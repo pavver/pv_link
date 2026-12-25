@@ -1,7 +1,7 @@
 //! One established connection: reader task, writer task, heartbeat and RTT.
 
-use super::cipher::{RxCipher, TxCipher};
 use super::{ConnectionId, ConnectionLimits};
+use super::{RxCipher, TxCipher};
 use crate::error::TransportError;
 use crate::frame::{
     Assembled, ChunkHeader, ChunkKind, CloseReason, Message, Priority, Reassembler, encode_chunk,

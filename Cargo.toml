@@ -19,7 +19,7 @@ ws = ["crypto", "dep:tokio-util", "dep:url", "dep:futures-util", "dep:tokio-tung
 # Server side (native only).
 server = ["ws"]
 # Unencrypted channel for tests only. Never enable in production builds.
-insecure-plain = ["ws"]
+insecure-plain = ["ws", "pv_link_core/insecure-plain"]
 
 # ---------------------------------------------------------------------------
 # Dependencies

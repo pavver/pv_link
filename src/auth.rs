@@ -20,21 +20,6 @@ use async_trait::async_trait;
 #[cfg(feature = "crypto")]
 use crate::crypto::PublicKey;
 
-/// Client → server message codes (first byte of an `Auth` chunk).
-#[cfg(feature = "ws")]
-pub(crate) mod client_code {
-    pub const HELLO: u8 = 1;
-    pub const CREDENTIALS: u8 = 2;
-}
-
-/// Server → client message codes (first byte of an `Auth` chunk).
-#[cfg(feature = "ws")]
-pub(crate) mod server_code {
-    pub const ACCEPTED: u8 = 1;
-    pub const CREDENTIALS_REQUIRED: u8 = 2;
-    pub const REJECTED: u8 = 3;
-}
-
 /// Client side authentication data provider.
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
@@ -57,16 +42,7 @@ pub trait ClientAuth: MaybeSendSync {
     async fn on_rejected(&self, reason: &[u8]);
 }
 
-/// Decision of the server authentication hook.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AuthDecision {
-    /// The device is authenticated; `payload` is delivered to the client and to the server code.
-    Accepted { payload: Vec<u8> },
-    /// The device key is unknown; login and password are required.
-    CredentialsRequired,
-    /// Authentication failed.
-    Rejected { reason: Vec<u8> },
-}
+pub use pv_link_core::setup::AuthDecision;
 
 /// Server side authentication hook.
 ///

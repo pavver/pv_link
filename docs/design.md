@@ -40,7 +40,7 @@ NotifiApp зараз не використовується: його перех�
 
 | Репозиторій | Що в ньому |
 | :--- | :--- |
-| [pv_link_core](https://github.com/pavver/pv_link_core) | no_std + alloc, без вводу-виводу: кадри, збирання, mux, Noise, ключі; далі `Setup`, `Session` |
+| [pv_link_core](https://github.com/pavver/pv_link_core) | no_std + alloc, без вводу-виводу: кадри, збирання, mux, Noise, ключі, `Setup`; далі `Session` |
 | [pv_link](https://github.com/pavver/pv_link) | адаптери: `native` (tokio, клієнт і сервер), `browser` (wasm), `esp` (ESP-IDF) |
 | `pv_iot_protocol` (є) | шар команд: базові команди всіх пристроїв, пересилання команд типу, версії (§11) |
 | `power-monitor-api` (новий) | команди саме power-monitor: прошивка, застосунок, веб |
@@ -79,9 +79,11 @@ impl Session {
   `Notify`), блокуючий — на своєму м'ютексі й умовній змінній.
 - **Час** — `Instant` ядра: мілісекунди від довільного початку (`u64`). Кожен адаптер бере їх зі
   свого годинника (tokio, `performance.now()`, `esp_timer`).
-- **`Setup`** — так само: `on_message` / `poll_transmit` / `poll_outcome` для обміну версіями,
+- **`Setup`** — `ClientSetup` і `ServerSetup`: `next_step()` каже адаптеру, що робити (надіслати,
+  прийняти й передати в `on_message`, спитати хук автентифікації, готово), для обміну версіями,
   Noise XX і фази `Auth`. Рішення `ServerAuth` / `ClientAuth` адаптер приймає асинхронно й
-  передає назад (`setup.auth_decision(...)`), тож async-трейти лишаються поза ядром.
+  передає назад (`decide`, `hello`, `credentials`), тож async-трейти лишаються поза ядром.
+  Таймаут і закриття сокета після збою — теж в адаптері.
 
 **Що це дає:**
 
@@ -177,7 +179,7 @@ impl Session {
 1. ✅ `pv_link_core`: `frame/` і `crypto/` (Noise, ключі) у no_std + alloc; `pv_link` на ядрі. Ті самі
    57 тестів зелені, CI зелений в обох.
 2. ✅ `mux` у ядро: без пробуджень, час ззовні (`Timestamp`); tokio-адаптер додає свої `Notify`.
-3. `Setup` як машина станів; tokio-клієнт і сервер переходять на неї.
+3. ✅ `Setup` як машина станів; tokio-клієнт і сервер переходять на неї.
 4. `Session` як машина станів (heartbeat, RTT, закриття, вікно, номери); задачі адаптера стають
    тонкими. Тести двох сесій у пам'яті з імітованим годинником.
 5. Симетричні напрямки + `Settings` + мітка версії.
