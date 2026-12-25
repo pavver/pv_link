@@ -1,6 +1,6 @@
-//! # notifiapp-transport
+//! # pv_link
 //!
-//! Byte transport between NotifiApp clients and servers.
+//! Byte transport between devices, clients and servers, over the sans-IO core `pv_link_core`.
 //! It knows nothing about protocol types: requests, responses and events are opaque `Vec<u8>`.
 //!
 //! ```text
@@ -24,7 +24,7 @@
 //! ## Client
 //!
 //! ```ignore
-//! let config = ClientConfig::new("NOTIFI_APP", PROTOCOL_VERSION)?;
+//! let config = ClientConfig::new("MY_APP", PROTOCOL_VERSION)?;
 //! let client = TransportClient::new(config, Arc::new(MyAuth), Arc::new(FileKeyStore::new(dir)));
 //! client.set_profile(profile)?;
 //! client.network_changed(NetworkHint::Wifi { ssid: Some("Home".into()) });
@@ -34,7 +34,7 @@
 //! ## Server
 //!
 //! ```ignore
-//! let conn = notifiapp_transport::server::accept(ws, config, auth).await?;
+//! let conn = pv_link::server::accept(ws, config, auth).await?;
 //! while let Some(Incoming::Request { id, payload, .. }) = conn.incoming.recv().await {
 //!     conn.handle.respond(id, handle(payload).await).await?;
 //! }
@@ -42,7 +42,7 @@
 
 pub mod auth;
 pub mod error;
-pub mod frame;
+pub use pv_link_core::frame;
 pub mod runtime;
 
 #[cfg(feature = "crypto")]

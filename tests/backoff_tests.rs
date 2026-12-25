@@ -1,6 +1,4 @@
-use notifiapp_transport::client::{
-    BackoffStrategy, ConstantBackoff, ExponentialBackoff, LinearBackoff,
-};
+use pv_link::client::{BackoffStrategy, ConstantBackoff, ExponentialBackoff, LinearBackoff};
 use std::time::Duration;
 
 #[test]

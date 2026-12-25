@@ -71,3 +71,13 @@ pub enum TransportError {
     #[error("stream ended with remote error ({} bytes)", .0.len())]
     Remote(Vec<u8>),
 }
+
+impl From<pv_link_core::Error> for TransportError {
+    fn from(error: pv_link_core::Error) -> Self {
+        match error {
+            pv_link_core::Error::Protocol(text) => Self::Protocol(text),
+            pv_link_core::Error::Handshake(text) => Self::HandshakeFailed(text),
+            pv_link_core::Error::Key(text) => Self::KeyStore(text),
+        }
+    }
+}

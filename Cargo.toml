@@ -1,10 +1,11 @@
 [package]
-name = "notifiapp-transport"
-version = "0.2.0"
+name = "pv_link"
+version = "0.1.0"
 edition = "2024"
-description = "Shared transport layer for notifiapp services: WebSocket + Noise XX + chunked WFQ framing"
+description = "pv_link transport adapters over pv_link_core: WebSocket + Noise XX + chunked WFQ"
 license = "MIT"
-repository = "https://github.com/pavvers1/notifiapp-transport"
+exclude = ["/.github", "/tools", "AGENTS.md", "CLAUDE.md", "MAP.md", ".mapignore"]
+repository = "https://github.com/pavver/pv_link"
 
 # ---------------------------------------------------------------------------
 # Feature flags
@@ -12,7 +13,7 @@ repository = "https://github.com/pavvers1/notifiapp-transport"
 [features]
 default = ["ws", "crypto"]
 # Noise XX, device / server keys, fingerprints and key stores.
-crypto = ["dep:snow", "dep:blake2", "dep:zeroize"]
+crypto = ["dep:zeroize"]
 # WebSocket client (native and wasm32). Device keys are mandatory, so `ws` implies `crypto`.
 ws = ["crypto", "dep:futures-util", "dep:tokio-tungstenite", "dep:gloo-net"]
 # Server side (native only).
@@ -34,8 +35,7 @@ url = "2.5.8"
 
 futures-util = { version = "0.3.33", features = ["sink"], optional = true }
 
-snow = { version = "0.10.0", optional = true }
-blake2 = { version = "0.10.6", optional = true }
+pv_link_core = { git = "https://github.com/pavver/pv_link_core", branch = "main" }
 zeroize = { version = "1.9.0", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -44,8 +44,7 @@ tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-native-roots"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 tokio = { version = "1.53.1", features = ["sync", "macros"] }
-ring = { version = "0.17", features = ["wasm32_unknown_unknown_js"] }
-getrandom = { version = "0.3", features = ["wasm_js"] }
+getrandom = { version = "0.4", features = ["wasm_js"] }
 gloo-net = { version = "0.7.0", features = ["websocket"], optional = true }
 wasm-bindgen-futures = "0.4.42"
 gloo-timers = { version = "0.3.0", features = ["futures"] }

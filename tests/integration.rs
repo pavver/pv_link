@@ -1,13 +1,13 @@
-use notifiapp_transport::auth::{AuthDecision, ClientAuth, ServerAuth};
-use notifiapp_transport::client::{
+use parking_lot::Mutex;
+use pv_link::auth::{AuthDecision, ClientAuth, ServerAuth};
+use pv_link::client::{
     ConstantBackoff, Endpoint, EndpointId, EndpointKind, NetworkHint, ServerProfile,
 };
-use notifiapp_transport::crypto::{KeyStore, Keypair, MemoryKeyStore, PublicKey};
-use notifiapp_transport::{
+use pv_link::crypto::{KeyStore, Keypair, MemoryKeyStore, PublicKey};
+use pv_link::{
     ClientConfig, CloseReason, ConnectionEvent, ConnectionEventReceiver, Incoming, Priority,
     ServerConfig, ServerConnection, TransportClient, TransportError, TransportState,
 };
-use parking_lot::Mutex;
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -105,7 +105,7 @@ struct ServerOpts {
 impl Default for ServerOpts {
     fn default() -> Self {
         Self {
-            auth: Arc::new(notifiapp_transport::AcceptAll),
+            auth: Arc::new(pv_link::AcceptAll),
             incoming_capacity: None,
             heartbeat_interval: None,
             heartbeat_timeout: None,
@@ -125,7 +125,7 @@ struct TestServer {
     tcp_accepted: Arc<AtomicUsize>,
     cancels: mpsc::UnboundedReceiver<u32>,
     #[allow(dead_code)]
-    handles: Arc<Mutex<Vec<notifiapp_transport::ConnectionHandle>>>,
+    handles: Arc<Mutex<Vec<pv_link::ConnectionHandle>>>,
     shutdown: CancellationToken,
 }
 
@@ -199,7 +199,7 @@ async fn start_server_internal(
                                 return;
                             }
                         };
-                        let conn = match notifiapp_transport::accept(ws, config_clone, auth_clone).await {
+                        let conn = match pv_link::accept(ws, config_clone, auth_clone).await {
                             Ok(c) => c,
                             Err(e) => {
                                 tracing::debug!("transport accept failed: {e}");

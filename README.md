@@ -1,85 +1,65 @@
-# NotifiApp Transport
+# pv_link
 
-Транспортний рівень екосистеми NotifiApp.
-Він переносить байти між клієнтом і сервером і нічого не знає про типи протоколу.
-Специфікація — [docs/refactor/TRANSPORT_V2_SPEC.md](../docs/refactor/TRANSPORT_V2_SPEC.md).
+Byte transport between devices, clients and servers. It knows nothing about protocol types: requests,
+responses and events are opaque bytes. The protocol code itself (framing, reassembly, Noise XX) is the
+sans-IO core [pv_link_core](https://github.com/pavver/pv_link_core); this crate runs it.
 
-## Можливості
+```text
+WebSocket (tokio-tungstenite / gloo-net)
+  → "NAME VERSION" / PROTOCOL_ACCEPTED
+  → Noise_XX_25519_ChaChaPoly_BLAKE2b (persistent device key, pinned server key)
+  → Auth (known device key, or login + password once)
+  → chunks: 8-byte header + ≤ chunk_size payload, one chunk per WS message
+  → WFQ over chunks (RealTime 8 / Normal 4 / Stream 2 / Bulk 1), control frames first
+```
 
-- WebSocket: нативний `tokio-tungstenite` і браузерний `gloo-net` (`wasm32-unknown-unknown`).
-- Noise XX (`Noise_XX_25519_ChaChaPoly_BLAKE2b`) з постійним ключем пристрою на кожен профіль сервера.
-- Закріплення ключа сервера (TOFU) і відбиток ключа для показу людині.
-- Автентифікація: відомий ключ пристрою — без пароля; невідомий — логін і пароль один раз.
-- Шматки по 16 КіБ з 8-байтним заголовком; збирання з чергуванням шматків різних повідомлень.
-- WFQ на рівні шматків (8 / 4 / 2 / 1), керувальні кадри поза чергою.
-- Вікно керування потоком для `Stream` / `Bulk` (`WindowUpdate`): великі передачі не затримують звичайні запити в буферах сокетів.
-- Обмежені черги зі зворотним тиском замість мовчазного відкидання.
-- Окремі задачі читання і запису; heartbeat з вимірюванням RTT.
-- Потокові відповіді та скасування запитів (`Cancel`).
-- Профіль сервера з кількома адресами, пріоритет локальної мережі, підказки мережі від застосунку.
-- Перемикання адрес без розриву (нове з'єднання → перенесення запитів → закриття старого).
+## Adapters
 
-## Фічі
+| Where | Status |
+|---|---|
+| Native (tokio): client and server | works |
+| Browser (wasm, `gloo-net`): client | works |
+| ESP-IDF: client to a server, server for LAN clients | planned |
 
-| Фіча | За замовчуванням | Призначення |
+## Features
+
+- Server key pinning (TOFU) and fingerprints for people.
+- Known device key connects without a password; an unknown one logs in once.
+- 16 KiB chunks with interleaved reassembly; WFQ per chunk, control frames out of band.
+- Delay-based flow window for `Stream` / `Bulk` (LEDBAT-like): bulk transfers yield to requests.
+- Bounded queues with backpressure instead of silent drops.
+- Separate reader and writer tasks; heartbeat with RTT.
+- Streamed responses and request cancellation.
+- A server profile with several endpoints, LAN first, seamless switching between them.
+
+| Feature | Default | Description |
 |---|---|---|
-| `ws` | так | WebSocket-клієнт; вмикає `crypto` |
-| `crypto` | так | Noise XX, ключі, відбитки, сховища ключів |
-| `server` | ні | Серверна частина (`accept`), лише нативно |
-| `insecure-plain` | ні | Канал без шифрування, лише для тестів |
+| `ws` | yes | WebSocket client (native and wasm32); implies `crypto` |
+| `crypto` | yes | key stores (keys and Noise come from the core) |
+| `server` | no | server side `accept`, native only |
+| `insecure-plain` | no | unencrypted channel, tests only |
 
-## Використання
-
-Клієнт:
+## Use
 
 ```rust,ignore
-let config = ClientConfig::new("NOTIFI_APP", PROTOCOL_VERSION)?;
+let config = ClientConfig::new("MY_APP", PROTOCOL_VERSION)?;
 let client = TransportClient::new(config, Arc::new(MyAuth), Arc::new(FileKeyStore::new(dir)));
 client.set_profile(profile)?;
-client.network_changed(NetworkHint::Wifi { ssid: Some("Home".into()) });
-
-let mut events = client.connection_events();
 let response = client.request(bytes, Priority::Normal).await?;
 ```
 
-Сервер:
-
 ```rust,ignore
-let config = Arc::new(ServerConfig::new("NOTIFI_APP", PROTOCOL_VERSION, server_keypair)?);
-let mut conn = notifiapp_transport::accept(ws, config, auth).await?;
-while let Some(msg) = conn.incoming.recv().await {
-    if let Incoming::Request { id, payload, .. } = msg {
-        conn.handle.respond(id, process(payload).await).await?;
-    }
+let config = Arc::new(ServerConfig::new("MY_APP", PROTOCOL_VERSION, server_keypair)?);
+let mut conn = pv_link::accept(ws, config, auth).await?;
+while let Some(Incoming::Request { id, payload, .. }) = conn.incoming.recv().await {
+    conn.handle.respond(id, process(payload).await).await?;
 }
 ```
 
-## Обмеження
+## Origin
 
-- `flow_window` — верхня межа вікна `Stream` / `Bulk`; швидкість обмежена `вікно / RTT`.
-- Фактичне вікно адаптивне (як LEDBAT, RFC 6817): росте, поки RTT близький до мінімального, і зменшується, коли черга на шляху додає понад 30 мс.
-- Так масові завантаження поступаються `Normal` / `RealTime` і стороннім потокам (WebRTC), а не заповнюють буфери.
-- Нижня межа вікна — 32 КіБ (або один шматок); при затримці понад ціль `Bulk` сповільнюється до `32 КіБ / RTT`.
-- За замовчуванням 512 КіБ: ~5 МБ/с при RTT 100 мс без черги.
+Split from `notifiapp-transport` (same author, MIT), with its history.
 
-## Структура
+## License
 
-- [src/lib.rs](src/lib.rs) — публічне API та реекспорти.
-- [src/runtime.rs](src/runtime.rs) — `spawn` / `sleep` / `timeout` / `Instant` для native і WASM.
-- [src/error.rs](src/error.rs) — `TransportError`.
-- [src/auth.rs](src/auth.rs) — трейти `ClientAuth` / `ServerAuth`, `AuthDecision`.
-- [src/frame/](src/frame/) — заголовок шматка, розбиття і збирання повідомлень, коди `Error` / `Close`.
-- [src/crypto/](src/crypto/) — Noise XX, `Keypair`, `PublicKey`, `fingerprint`, `KeyStore`.
-- [src/mux/](src/mux/) — WFQ над шматками, обмежені черги, керувальні кадри.
-- [src/link/](src/link/) — WebSocket native / wasm за спільним трейтом `Link`.
-- [src/connection/](src/connection/) — встановлене з'єднання: читання, запис, heartbeat, RTT.
-- [src/client/](src/client/) — `TransportClient`, профіль, вибір адреси, перемикання, стан.
-- [src/server/](src/server/) — `accept`, `ServerConnection`, `ConnectionHandle`.
-
-## Перевірка
-
-```sh
-cargo test --features server
-cargo clippy --all-targets --features server,insecure-plain -- -D warnings
-cargo build --target wasm32-unknown-unknown --no-default-features --features ws,crypto
-```
+MIT

@@ -1,7 +1,7 @@
-use super::keys::Keypair;
 use crate::error::TransportError;
 use crate::runtime::MaybeSendSync;
 use parking_lot::Mutex;
+use pv_link_core::Keypair;
 use std::collections::HashMap;
 
 /// Persistent storage of device keys, one key pair per server profile.
@@ -108,7 +108,7 @@ mod file {
             match std::fs::read(&path) {
                 Ok(bytes) => {
                     let bytes = zeroize::Zeroizing::new(bytes);
-                    Keypair::from_bytes(&bytes).map(Some)
+                    Ok(Some(Keypair::from_bytes(&bytes)?))
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err(io_err(&path, e)),

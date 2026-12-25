@@ -11,7 +11,7 @@ pub(crate) enum TxCipher {
 impl TxCipher {
     pub(crate) fn seal(&mut self, chunk: &[u8]) -> Result<Vec<u8>, TransportError> {
         match self {
-            Self::Noise(noise) => noise.encrypt(chunk),
+            Self::Noise(noise) => Ok(noise.encrypt(chunk)?),
             #[cfg(feature = "insecure-plain")]
             Self::Plain => Ok(chunk.to_vec()),
         }
@@ -28,7 +28,7 @@ pub(crate) enum RxCipher {
 impl RxCipher {
     pub(crate) fn open(&mut self, data: &[u8]) -> Result<Vec<u8>, TransportError> {
         match self {
-            Self::Noise(noise) => noise.decrypt(data),
+            Self::Noise(noise) => Ok(noise.decrypt(data)?),
             #[cfg(feature = "insecure-plain")]
             Self::Plain => Ok(data.to_vec()),
         }
