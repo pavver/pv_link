@@ -1311,12 +1311,24 @@ async fn a_profile_without_a_key_keeps_the_pinned_one()
     assert!(client.current_state().is_online());
 
     // The same address now answers with another key: the pinned key must catch it.
+    // Stopping a test server only stops it accepting, so the impostor takes the address
+    // first and the old session is closed after.
+    drop(server);
+    let mut impostor = None;
+    for _ in 0..50 {
+        match start_server_on_addr(addr, Keypair::generate()?, ServerOpts::default()).await {
+            Ok(started) => {
+                impostor = Some(started);
+                break;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    }
+    let _impostor = impostor.ok_or("the old listener kept the address")?;
     assert_eq!(
         client.request(b"close".to_vec(), Priority::Normal).await?,
         b"ok"
     );
-    drop(server);
-    let _impostor = start_server_on_addr(addr, Keypair::generate()?, ServerOpts::default()).await?;
     wait_state(&mut state, |s| {
         matches!(s, TransportState::ServerKeyMismatch { .. })
     })
