@@ -150,7 +150,7 @@ impl Mux {
     }
 
     /// Queue a data message without waiting; `BufferFull` if the level is full.
-    #[cfg_attr(not(any(feature = "server", test)), allow(dead_code))]
+    #[cfg(any(feature = "server", test))]
     pub(crate) fn try_send(
         &self,
         kind: ChunkKind,

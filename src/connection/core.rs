@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 pub(crate) enum Inbound {
     Message {
         kind: ChunkKind,
-        #[cfg_attr(not(feature = "server"), allow(dead_code))]
+        #[cfg(feature = "server")]
         priority: Priority,
         id: u32,
         payload: Vec<u8>,
@@ -106,7 +106,7 @@ impl Core {
     }
 
     /// Queue a data message or fail with `BufferFull`.
-    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    #[cfg(feature = "server")]
     pub(crate) fn try_send(
         &self,
         kind: ChunkKind,
@@ -354,11 +354,14 @@ fn handle_chunk(
             match reassembler.feed(header, payload)? {
                 Some(Assembled::Message {
                     kind,
+                    #[cfg(feature = "server")]
                     priority,
                     id,
                     payload,
+                    ..
                 }) => Some(Inbound::Message {
                     kind,
+                    #[cfg(feature = "server")]
                     priority,
                     id,
                     payload,

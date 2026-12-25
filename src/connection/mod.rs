@@ -8,6 +8,8 @@ pub use self::core::CloseInfo;
 pub(crate) use self::core::{Core, Inbound};
 pub(crate) use cipher::{RxCipher, TxCipher};
 
+use crate::error::TransportError;
+use crate::frame::MAX_CHUNK_SIZE;
 use crate::runtime::Duration;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -41,4 +43,21 @@ pub(crate) struct ConnectionLimits {
     pub flow_window: usize,
     pub heartbeat_interval: Duration,
     pub heartbeat_timeout: Duration,
+}
+
+impl ConnectionLimits {
+    /// Chunks must fit one Noise message and messages must be allowed at all.
+    pub(crate) fn validate(&self) -> Result<(), TransportError> {
+        if self.chunk_size == 0 || self.chunk_size > MAX_CHUNK_SIZE {
+            return Err(TransportError::InvalidConfig(format!(
+                "chunk_size must be in 1..={MAX_CHUNK_SIZE}"
+            )));
+        }
+        if self.max_message_size == 0 || self.max_partial_messages == 0 {
+            return Err(TransportError::InvalidConfig(
+                "message limits must be positive".into(),
+            ));
+        }
+        Ok(())
+    }
 }

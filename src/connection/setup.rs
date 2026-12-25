@@ -38,22 +38,30 @@ pub(crate) async fn send_text<L: Link>(link: &mut L, text: String) -> Result<(),
 }
 
 pub(crate) async fn recv_text<L: Link>(link: &mut L) -> Result<String, TransportError> {
-    match link.next().await {
-        Some(Ok(LinkMessage::Text(t))) => Ok(t),
-        Some(Ok(LinkMessage::Binary(_))) => Err(TransportError::HandshakeFailed(
-            "expected text message".into(),
-        )),
-        Some(Err(e)) => Err(e),
-        None => Err(TransportError::ConnectionLost),
-    }
+    recv(link, "text", |message| match message {
+        LinkMessage::Text(text) => Some(text),
+        LinkMessage::Binary(_) => None,
+    })
+    .await
 }
 
 pub(crate) async fn recv_binary<L: Link>(link: &mut L) -> Result<Vec<u8>, TransportError> {
+    recv(link, "binary", |message| match message {
+        LinkMessage::Binary(bytes) => Some(bytes),
+        LinkMessage::Text(_) => None,
+    })
+    .await
+}
+
+/// The next message of the kind `pick` accepts; any other kind fails the handshake.
+async fn recv<L: Link, T>(
+    link: &mut L,
+    kind: &str,
+    pick: impl FnOnce(LinkMessage) -> Option<T>,
+) -> Result<T, TransportError> {
     match link.next().await {
-        Some(Ok(LinkMessage::Binary(b))) => Ok(b),
-        Some(Ok(LinkMessage::Text(_))) => Err(TransportError::HandshakeFailed(
-            "expected binary message".into(),
-        )),
+        Some(Ok(message)) => pick(message)
+            .ok_or_else(|| TransportError::HandshakeFailed(format!("expected {kind} message"))),
         Some(Err(e)) => Err(e),
         None => Err(TransportError::ConnectionLost),
     }

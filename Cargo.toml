@@ -61,3 +61,7 @@ required-features = ["server"]
 [[test]]
 name = "backoff_tests"
 required-features = ["ws"]
+
+[[test]]
+name = "config"
+required-features = ["server"]

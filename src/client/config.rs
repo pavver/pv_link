@@ -3,8 +3,7 @@ use crate::connection::ConnectionLimits;
 use crate::connection::setup::validate_protocol_string;
 use crate::error::TransportError;
 use crate::frame::{
-    DEFAULT_CHUNK_SIZE, DEFAULT_FLOW_WINDOW, DEFAULT_MAX_MESSAGE_SIZE,
-    DEFAULT_MAX_PARTIAL_MESSAGES, MAX_CHUNK_SIZE,
+    DEFAULT_CHUNK_SIZE, DEFAULT_FLOW_WINDOW, DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MAX_PARTIAL_MESSAGES,
 };
 use crate::runtime::Duration;
 use std::sync::Arc;
@@ -106,17 +105,7 @@ impl ClientConfig {
     pub fn validate(&self) -> Result<(), TransportError> {
         validate_protocol_string("protocol name", &self.protocol_name)?;
         validate_protocol_string("protocol version", &self.protocol_version)?;
-        if self.chunk_size == 0 || self.chunk_size > MAX_CHUNK_SIZE {
-            return Err(TransportError::InvalidConfig(format!(
-                "chunk_size must be in 1..={MAX_CHUNK_SIZE}"
-            )));
-        }
-        if self.max_message_size == 0 || self.max_partial_messages == 0 {
-            return Err(TransportError::InvalidConfig(
-                "message limits must be positive".into(),
-            ));
-        }
-        Ok(())
+        self.limits().validate()
     }
 
     pub(crate) fn limits(&self) -> ConnectionLimits {
