@@ -81,3 +81,29 @@ impl From<pv_link_core::Error> for TransportError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn core_errors_keep_their_meaning_and_text() {
+        let cases = [
+            (
+                pv_link_core::Error::Protocol("p".into()),
+                TransportError::Protocol("p".into()),
+            ),
+            (
+                pv_link_core::Error::Handshake("h".into()),
+                TransportError::HandshakeFailed("h".into()),
+            ),
+            (
+                pv_link_core::Error::Key("k".into()),
+                TransportError::KeyStore("k".into()),
+            ),
+        ];
+        for (core, transport) in cases {
+            assert_eq!(TransportError::from(core), transport);
+        }
+    }
+}

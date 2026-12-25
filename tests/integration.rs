@@ -100,6 +100,8 @@ struct ServerOpts {
     protocol_version: &'static str,
     ignore_incoming: bool,
     flow_window: Option<usize>,
+    max_message_size: Option<usize>,
+    insecure_plain: bool,
 }
 
 impl Default for ServerOpts {
@@ -112,6 +114,8 @@ impl Default for ServerOpts {
             protocol_version: "1",
             ignore_incoming: false,
             flow_window: None,
+            max_message_size: None,
+            insecure_plain: false,
         }
     }
 }
@@ -160,6 +164,10 @@ async fn start_server_internal(
     if let Some(fw) = opts.flow_window {
         config.flow_window = fw;
     }
+    if let Some(max) = opts.max_message_size {
+        config.max_message_size = max;
+    }
+    config.insecure_plain = opts.insecure_plain;
     if let Some(hi) = opts.heartbeat_interval {
         config.heartbeat_interval = hi;
     }
@@ -1091,5 +1099,160 @@ async fn returns_to_local_endpoint_without_network_change()
     .await?;
     let resp = client.request(b"echo".to_vec(), Priority::Normal).await?;
     assert_eq!(resp, b"echo");
+    Ok(())
+}
+
+fn endpoint(id: &str, addr: SocketAddr) -> Endpoint {
+    Endpoint {
+        id: EndpointId::new(id),
+        url: format!("ws://{addr}"),
+        kind: EndpointKind::Remote,
+        enabled: true,
+    }
+}
+
+fn online_on(id: &'static str) -> impl Fn(&TransportState) -> bool {
+    move |s| matches!(s, TransportState::Online { endpoint, .. } if endpoint.0 == id)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forcing_an_endpoint_moves_the_connection_there()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let keypair = Keypair::generate()?;
+    let a = start_server_with_key(keypair.clone(), ServerOpts::default()).await?;
+    let b = start_server_with_key(keypair, ServerOpts::default()).await?;
+    let client = TransportClient::new(
+        default_client_config()?,
+        Arc::new(TestClientAuth::new(None)),
+        Arc::new(MemoryKeyStore::new()),
+    );
+    let mut state = client.state();
+    client.set_profile(ServerProfile {
+        id: "force".into(),
+        endpoints: vec![endpoint("a", a.addr), endpoint("b", b.addr)],
+        server_key: Some(a.key),
+        forced_endpoint: None,
+    })?;
+    wait_state(&mut state, online_on("a")).await?;
+
+    client.force_endpoint(Some(EndpointId::new("b")));
+    wait_state(&mut state, online_on("b")).await?;
+    assert_eq!(
+        client.request(b"on-b".to_vec(), Priority::Normal).await?,
+        b"on-b"
+    );
+
+    client.force_endpoint(Some(EndpointId::new("a")));
+    wait_state(&mut state, online_on("a")).await?;
+    assert_eq!(
+        client.request(b"on-a".to_vec(), Priority::Normal).await?,
+        b"on-a"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_now_skips_the_backoff() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let keypair = Keypair::generate()?;
+    let mut config = default_client_config()?;
+    config.backoff = Arc::new(ConstantBackoff::new(Duration::from_secs(60)));
+    let client = TransportClient::new(
+        config,
+        Arc::new(TestClientAuth::new(None)),
+        Arc::new(MemoryKeyStore::new()),
+    );
+    let mut state = client.state();
+    client.set_profile(make_profile("now", addr, Some(keypair.public)))?;
+    wait_state(&mut state, |s| {
+        matches!(s, TransportState::Reconnecting { .. })
+    })
+    .await?;
+
+    let _server = start_server_on_addr(addr, keypair, ServerOpts::default()).await?;
+    client.reconnect_now();
+    wait_state(&mut state, |s| s.is_online()).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provided_credentials_leave_unauthorized()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let server = start_server(ServerOpts {
+        auth: Arc::new(TestServerAuth::new(true, true)),
+        ..Default::default()
+    })
+    .await?;
+    let client_auth = Arc::new(TestClientAuth::new(None));
+    let client = TransportClient::new(
+        default_client_config()?,
+        client_auth.clone(),
+        Arc::new(MemoryKeyStore::new()),
+    );
+    let mut state = client.state();
+    client.set_profile(make_profile("creds", server.addr, Some(server.key)))?;
+    wait_state(&mut state, |s| *s == TransportState::Unauthorized).await?;
+
+    *client_auth.creds.lock() = Some(b"user:pass".to_vec());
+    client.provide_credentials();
+    wait_state(&mut state, |s| s.is_online()).await?;
+    assert_eq!(
+        client.request(b"in".to_vec(), Priority::Normal).await?,
+        b"in"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_over_the_server_limit_is_refused_as_too_large()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let server = start_server(ServerOpts {
+        max_message_size: Some(1024),
+        ..Default::default()
+    })
+    .await?;
+    let client = TransportClient::new(
+        default_client_config()?,
+        Arc::new(TestClientAuth::new(None)),
+        Arc::new(MemoryKeyStore::new()),
+    );
+    let mut state = client.state();
+    client.set_profile(make_profile("big", server.addr, Some(server.key)))?;
+    wait_state(&mut state, |s| s.is_online()).await?;
+
+    let refused = client.request(vec![7; 4096], Priority::Normal).await;
+    assert!(
+        matches!(refused, Err(TransportError::MessageTooLarge { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(
+        client.request(b"small".to_vec(), Priority::Normal).await?,
+        b"small"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_plain_test_channel_carries_requests_when_both_sides_allow_it()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let server = start_server(ServerOpts {
+        insecure_plain: true,
+        ..Default::default()
+    })
+    .await?;
+    let mut config = default_client_config()?;
+    config.insecure_plain = true;
+    let client = TransportClient::new(
+        config,
+        Arc::new(TestClientAuth::new(None)),
+        Arc::new(MemoryKeyStore::new()),
+    );
+    let mut state = client.state();
+    client.set_profile(make_profile("plain", server.addr, Some(server.key)))?;
+    wait_state(&mut state, |s| s.is_online()).await?;
+    assert_eq!(
+        client.request(b"plain".to_vec(), Priority::Normal).await?,
+        b"plain"
+    );
     Ok(())
 }

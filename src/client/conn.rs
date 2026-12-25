@@ -110,6 +110,13 @@ impl ClientConn {
         }
     }
 
+    /// Tell the server to stop working on a request nobody waits for any more.
+    fn send_cancel(&self, id: u32) {
+        if let Err(e) = self.core.send_control(ChunkKind::Cancel, id, &[]) {
+            tracing::debug!(connection = %self.id(), error = %e, "failed to send cancel");
+        }
+    }
+
     fn has_pending(&self) -> bool {
         !self.table.lock().pending.is_empty()
     }
@@ -219,13 +226,8 @@ impl CancelGuard {
 
 impl Drop for CancelGuard {
     fn drop(&mut self) {
-        if self.armed
-            && self.conn.take(self.id).is_some()
-            && self.sent
-            && self.conn.is_open()
-            && let Err(e) = self.conn.core.send_control(ChunkKind::Cancel, self.id, &[])
-        {
-            tracing::debug!(connection = %self.conn.id(), error = %e, "failed to send cancel");
+        if self.armed && self.conn.take(self.id).is_some() && self.sent && self.conn.is_open() {
+            self.conn.send_cancel(self.id);
         }
     }
 }
@@ -256,65 +258,77 @@ async fn dispatch(
         match msg {
             Inbound::Message {
                 kind, id, payload, ..
-            } => match kind {
-                ChunkKind::Event => events.publish(payload).await,
-                ChunkKind::Response => {
-                    if let Some(entry) = conn.take(id) {
-                        deliver(entry, Ok(payload));
-                    }
-                }
-                ChunkKind::StreamItem => {
-                    if let Some(tx) = conn.stream_sender(id) {
-                        // Backpressure: a slow stream consumer slows down reading.
-                        unclaimed(tx.send(payload).await, "stream item");
-                    }
-                }
-                ChunkKind::StreamEnd => match conn.take(id) {
-                    Some(Pending::Stream { end, .. }) => {
-                        let outcome = if payload.is_empty() {
-                            Ok(())
-                        } else {
-                            Err(TransportError::Remote(payload))
-                        };
-                        unclaimed(end.send(outcome), "stream end");
-                    }
-                    Some(Pending::Single(tx)) => unclaimed(
-                        tx.send(Err(TransportError::Protocol(
-                            "stream end for a single request".into(),
-                        ))),
-                        "response",
-                    ),
-                    None => {}
-                },
-                ChunkKind::Error => {
-                    if let Some(entry) = conn.take(id) {
-                        let error = match payload.first().copied().and_then(ErrorCode::from_u8) {
-                            Some(ErrorCode::MessageTooLarge) => {
-                                TransportError::MessageTooLarge { max }
-                            }
-                            _ => TransportError::Protocol("server refused the request".into()),
-                        };
-                        deliver(entry, Err(error));
-                    }
-                }
-                other => {
-                    tracing::debug!(connection = %conn.id(), ?other, "ignoring unexpected message from server");
-                }
-            },
+            } => on_message(&conn, &events, kind, id, payload, max).await,
             Inbound::TooLarge { kind, id } => {
                 tracing::debug!(connection = %conn.id(), ?kind, id, "dropping oversized message");
                 if kind != ChunkKind::Event
                     && let Some(entry) = conn.take(id)
                 {
-                    if let Err(e) = conn.core.send_control(ChunkKind::Cancel, id, &[]) {
-                        tracing::debug!(connection = %conn.id(), error = %e, "failed to send cancel");
-                    }
+                    conn.send_cancel(id);
                     deliver(entry, Err(TransportError::MessageTooLarge { max }));
                 }
             }
         }
     }
     conn.fail_all(TransportError::ConnectionLost);
+}
+
+/// One complete message from the server, handed to whoever waits for it.
+async fn on_message(
+    conn: &ClientConn,
+    events: &EventHub,
+    kind: ChunkKind,
+    id: u32,
+    payload: Vec<u8>,
+    max: usize,
+) {
+    match kind {
+        ChunkKind::Event => events.publish(payload).await,
+        ChunkKind::StreamItem => {
+            if let Some(tx) = conn.stream_sender(id) {
+                // Backpressure: a slow stream consumer slows down reading.
+                unclaimed(tx.send(payload).await, "stream item");
+            }
+        }
+        ChunkKind::Response | ChunkKind::StreamEnd | ChunkKind::Error => {
+            if let Some(entry) = conn.take(id) {
+                answer(entry, kind, payload, max);
+            }
+        }
+        other => {
+            tracing::debug!(connection = %conn.id(), ?other, "ignoring unexpected message from server");
+        }
+    }
+}
+
+/// The last word on a request: its response, the end of its stream, or a refusal.
+fn answer(entry: Pending, kind: ChunkKind, payload: Vec<u8>, max: usize) {
+    match (kind, entry) {
+        (ChunkKind::StreamEnd, Pending::Stream { end, .. }) => {
+            let outcome = if payload.is_empty() {
+                Ok(())
+            } else {
+                Err(TransportError::Remote(payload))
+            };
+            unclaimed(end.send(outcome), "stream end");
+        }
+        (ChunkKind::StreamEnd, single) => deliver(
+            single,
+            Err(TransportError::Protocol(
+                "stream end for a single request".into(),
+            )),
+        ),
+        (ChunkKind::Error, entry) => deliver(entry, Err(refusal(&payload, max))),
+        (_, entry) => deliver(entry, Ok(payload)),
+    }
+}
+
+/// The error an `Error` chunk from the server stands for.
+fn refusal(payload: &[u8], max: usize) -> TransportError {
+    match payload.first().copied().and_then(ErrorCode::from_u8) {
+        Some(ErrorCode::MessageTooLarge) => TransportError::MessageTooLarge { max },
+        _ => TransportError::Protocol("server refused the request".into()),
+    }
 }
 
 #[cfg(test)]
@@ -345,5 +359,67 @@ mod tests {
 
         assert_eq!(items_rx.try_recv().ok(), Some(b"response".to_vec()));
         assert!(matches!(end_rx.try_recv(), Ok(Ok(()))));
+    }
+
+    fn stream() -> (
+        Pending,
+        mpsc::Receiver<Vec<u8>>,
+        oneshot::Receiver<Result<(), TransportError>>,
+    ) {
+        let (items, items_rx) = mpsc::channel(4);
+        let (end, end_rx) = oneshot::channel();
+        (Pending::Stream { items, end }, items_rx, end_rx)
+    }
+
+    #[test]
+    fn a_stream_end_closes_the_stream_with_ok_or_the_remote_error() {
+        let (entry, _items, mut end) = stream();
+        answer(entry, ChunkKind::StreamEnd, Vec::new(), 16);
+        assert!(matches!(end.try_recv(), Ok(Ok(()))));
+
+        let (entry, _items, mut end) = stream();
+        answer(entry, ChunkKind::StreamEnd, b"boom".to_vec(), 16);
+        assert!(matches!(end.try_recv(), Ok(Err(TransportError::Remote(p))) if p == b"boom"));
+    }
+
+    #[test]
+    fn a_stream_end_for_a_single_request_is_a_protocol_error() {
+        let (tx, mut rx) = oneshot::channel();
+        answer(Pending::Single(tx), ChunkKind::StreamEnd, Vec::new(), 16);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Err(TransportError::Protocol(_)))
+        ));
+    }
+
+    #[test]
+    fn a_response_is_handed_over_and_an_error_chunk_becomes_the_refusal() {
+        let (tx, mut rx) = oneshot::channel();
+        answer(Pending::Single(tx), ChunkKind::Response, b"ok".to_vec(), 16);
+        assert_eq!(rx.try_recv().ok(), Some(Ok(b"ok".to_vec())));
+
+        let (tx, mut rx) = oneshot::channel();
+        answer(
+            Pending::Single(tx),
+            ChunkKind::Error,
+            vec![ErrorCode::MessageTooLarge as u8],
+            16,
+        );
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(Err(TransportError::MessageTooLarge { max: 16 }))
+        );
+    }
+
+    #[test]
+    fn refusals_name_too_large_messages_and_nothing_else() {
+        let too_large = [ErrorCode::MessageTooLarge as u8];
+        assert_eq!(
+            refusal(&too_large, 8),
+            TransportError::MessageTooLarge { max: 8 }
+        );
+        for payload in [&[][..], &[ErrorCode::Unavailable as u8], &[0], &[99]] {
+            assert!(matches!(refusal(payload, 8), TransportError::Protocol(_)));
+        }
     }
 }

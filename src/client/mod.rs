@@ -6,6 +6,7 @@ mod conn;
 mod cycle;
 mod dial;
 mod events;
+mod policy;
 mod profile;
 mod state;
 mod supervisor;
@@ -22,8 +23,9 @@ use crate::auth::ClientAuth;
 use crate::crypto::KeyStore;
 use crate::error::TransportError;
 use crate::frame::Priority;
-use crate::runtime::{Instant, MaybeArc, sleep, spawn_detached, timeout};
+use crate::runtime::{Duration, Instant, MaybeArc, sleep, spawn_detached, timeout};
 use conn::{CancelGuard, ClientConn, StreamEnd};
+use policy::wait_for;
 
 /// A value handed to a caller that stopped waiting (its receiver is gone) has nowhere to go;
 /// that is no error of the transport, so it is only traced.
@@ -86,31 +88,16 @@ impl Shared {
             {
                 return Ok(conn);
             }
-            let mut offline_left = None;
-            match &*state_rx.borrow_and_update() {
-                TransportState::Unauthorized => return Err(TransportError::Unauthorized),
-                TransportState::VersionMismatch { client, server } => {
-                    return Err(TransportError::VersionMismatch {
-                        client: client.clone(),
-                        server: server.clone(),
-                    });
-                }
-                TransportState::ServerKeyMismatch { expected, actual } => {
-                    return Err(TransportError::ServerKeyMismatch {
-                        expected: expected.clone(),
-                        actual: actual.clone(),
-                    });
-                }
-                TransportState::Offline => {
-                    let since = (*self.offline_since.lock()).unwrap_or_else(Instant::now);
-                    let elapsed = since.elapsed();
-                    if elapsed >= self.config.offline_grace {
-                        return Err(TransportError::Offline);
-                    }
-                    offline_left = Some(self.config.offline_grace - elapsed);
-                }
-                _ => {}
-            }
+            // Offline without a recorded start has just begun.
+            let offline_for = self
+                .offline_since
+                .lock()
+                .map_or(Duration::ZERO, |s| s.elapsed());
+            let offline_left = wait_for(
+                &state_rx.borrow_and_update(),
+                offline_for,
+                self.config.offline_grace,
+            )?;
             let grace = async {
                 match offline_left {
                     Some(left) => sleep(left).await,
@@ -283,28 +270,11 @@ impl ResponseStream {
         if self.done {
             return None;
         }
-        if let Some((payload, priority)) = self.start.take() {
-            let shared = &self.shared;
-            let open = async move {
-                let conn = shared.active_conn().await?;
-                conn.open_stream(payload, priority, shared.config.event_capacity)
-                    .await
-            };
-            match timeout(shared.config.request_timeout, open).await {
-                Ok(Ok((rx, end, guard))) => {
-                    self.rx = Some(rx);
-                    self.end = Some(end);
-                    self.guard = Some(guard);
-                }
-                Ok(Err(e)) => {
-                    self.done = true;
-                    return Some(Err(e));
-                }
-                Err(_) => {
-                    self.done = true;
-                    return Some(Err(TransportError::RequestTimeout));
-                }
-            }
+        if let Some((payload, priority)) = self.start.take()
+            && let Err(e) = self.open(payload, priority).await
+        {
+            self.done = true;
+            return Some(Err(e));
         }
         if let Some(data) = self.rx.as_mut()?.recv().await {
             return Some(Ok(data));
@@ -316,6 +286,23 @@ impl ResponseStream {
         };
         self.finish();
         outcome.err().map(Err)
+    }
+
+    /// Send the request on the active connection, within the request timeout.
+    async fn open(&mut self, payload: Vec<u8>, priority: Priority) -> Result<(), TransportError> {
+        let shared = &self.shared;
+        let open = async move {
+            let conn = shared.active_conn().await?;
+            conn.open_stream(payload, priority, shared.config.event_capacity)
+                .await
+        };
+        let (rx, end, guard) = timeout(shared.config.request_timeout, open)
+            .await
+            .map_err(|_elapsed| TransportError::RequestTimeout)??;
+        self.rx = Some(rx);
+        self.end = Some(end);
+        self.guard = Some(guard);
+        Ok(())
     }
 
     fn finish(&mut self) {

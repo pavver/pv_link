@@ -4,6 +4,9 @@ use super::Shared;
 use super::conn::ClientConn;
 use super::cycle::{CycleResult, Report, run_cycle};
 use super::dial::{DialError, Dialed};
+use super::policy::{
+    ForceAction, Mode, Terminal, keeps_connection, on_force, reconnect_now_restarts,
+};
 use super::profile::{
     Endpoint, EndpointId, EndpointKind, NetworkHint, ServerProfile, ssid_matches,
 };
@@ -25,23 +28,6 @@ pub(crate) enum Command {
     Force(Option<EndpointId>),
     ProvideCredentials,
     ReconnectNow,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Terminal {
-    Version,
-    ServerKey,
-    Unauthorized,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Idle,
-    Dialing,
-    Online,
-    Backoff { until: Instant },
-    Offline,
-    Terminal(Terminal),
 }
 
 struct DialTask {
@@ -137,44 +123,35 @@ impl Supervisor {
         match cmd {
             Command::SetProfile(profile) => self.on_set_profile(profile),
             Command::Network(hint) => self.on_network(hint),
-            Command::Force(id) => {
-                let Some(profile) = self.profile.as_mut() else {
-                    return;
-                };
-                profile.forced_endpoint = id.clone();
-                match (self.mode, id) {
-                    (Mode::Online, Some(id)) => {
-                        if self.active.as_ref().is_none_or(|a| a.endpoint.id != id) {
-                            self.restart(CloseReason::Normal);
-                        }
-                    }
-                    (Mode::Online, None) => self.try_switch(),
-                    _ => self.restart(CloseReason::Normal),
-                }
-            }
+            Command::Force(id) => self.on_force(id),
             Command::ProvideCredentials => {
                 if self.mode == Mode::Terminal(Terminal::Unauthorized) {
                     self.restart(CloseReason::Normal);
                 }
             }
-            Command::ReconnectNow => match self.mode {
-                Mode::Backoff { .. }
-                | Mode::Offline
-                | Mode::Idle
-                | Mode::Terminal(Terminal::Version) => self.restart(CloseReason::Normal),
-                Mode::Online | Mode::Dialing | Mode::Terminal(_) => {}
-            },
+            Command::ReconnectNow => {
+                if reconnect_now_restarts(self.mode) {
+                    self.restart(CloseReason::Normal);
+                }
+            }
+        }
+    }
+
+    fn on_force(&mut self, id: Option<EndpointId>) {
+        let Some(profile) = self.profile.as_mut() else {
+            return;
+        };
+        profile.forced_endpoint = id.clone();
+        let active = self.active.as_ref().map(|a| &a.endpoint.id);
+        match on_force(self.mode, active, id.as_ref()) {
+            ForceAction::Restart => self.restart(CloseReason::Normal),
+            ForceAction::TrySwitch => self.try_switch(),
+            ForceAction::Keep => {}
         }
     }
 
     fn on_set_profile(&mut self, profile: ServerProfile) {
-        let keep = self.profile.as_ref().is_some_and(|old| {
-            old.id == profile.id
-                && old.endpoints == profile.endpoints
-                && old.forced_endpoint == profile.forced_endpoint
-                && (profile.server_key.is_none() || profile.server_key == old.server_key)
-        }) && matches!(self.mode, Mode::Online | Mode::Dialing);
-        if keep {
+        if keeps_connection(self.profile.as_ref(), &profile, self.mode) {
             // Typically the app storing the learned TOFU key: no reconnect needed.
             let learned = self.profile.as_ref().and_then(|p| p.server_key);
             self.profile = Some(ServerProfile {
