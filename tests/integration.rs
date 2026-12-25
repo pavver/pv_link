@@ -1278,3 +1278,65 @@ async fn the_plain_test_channel_skips_noise_on_both_sides()
     assert!(!client.current_state().is_online());
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_item_over_the_client_limit_ends_the_stream_as_too_large()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let server = start_server(ServerOpts::default()).await?;
+    let mut config = default_client_config()?;
+    config.max_message_size = 64 * 1024;
+    let client = TransportClient::new(
+        config,
+        Arc::new(TestClientAuth::new(None)),
+        Arc::new(MemoryKeyStore::new()),
+    );
+    let mut state = client.state();
+    client.set_profile(make_profile("limit", server.addr, Some(server.key)))?;
+    wait_state(&mut state, |s| s.is_online()).await?;
+
+    // The server streams one 1 MiB item.
+    let mut stream = client.request_stream(b"stream:1".to_vec(), Priority::Stream);
+    let first = tokio::time::timeout(Duration::from_secs(5), stream.next()).await?;
+    assert!(
+        matches!(
+            first,
+            Some(Err(TransportError::MessageTooLarge { max: 65536 }))
+        ),
+        "{first:?}"
+    );
+    assert_eq!(
+        client.request(b"after".to_vec(), Priority::Normal).await?,
+        b"after"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_profile_without_a_key_keeps_the_pinned_one()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let server = start_server(ServerOpts::default()).await?;
+    let addr = server.addr;
+    let client = TransportClient::new(
+        default_client_config()?,
+        Arc::new(TestClientAuth::new(None)),
+        Arc::new(MemoryKeyStore::new()),
+    );
+    let mut state = client.state();
+    client.set_profile(make_profile("pin", addr, Some(server.key)))?;
+    wait_state(&mut state, |s| s.is_online()).await?;
+    client.set_profile(make_profile("pin", addr, None))?;
+    assert!(client.current_state().is_online());
+
+    // The same address now answers with another key: the pinned key must catch it.
+    assert_eq!(
+        client.request(b"close".to_vec(), Priority::Normal).await?,
+        b"ok"
+    );
+    drop(server);
+    let _impostor = start_server_on_addr(addr, Keypair::generate()?, ServerOpts::default()).await?;
+    wait_state(&mut state, |s| {
+        matches!(s, TransportState::ServerKeyMismatch { .. })
+    })
+    .await?;
+    Ok(())
+}
