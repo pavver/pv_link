@@ -3,13 +3,14 @@
 mod core;
 pub(crate) mod setup;
 
-pub use self::core::CloseInfo;
 pub(crate) use self::core::{Core, Inbound};
 pub(crate) use pv_link_core::crypto::{RxCipher, TxCipher};
+pub use pv_link_core::session::CloseInfo;
 
 use crate::error::TransportError;
 use crate::frame::MAX_CHUNK_SIZE;
 use crate::runtime::Duration;
+use pv_link_core::session::SessionConfig;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -58,5 +59,17 @@ impl ConnectionLimits {
             ));
         }
         Ok(())
+    }
+
+    pub(crate) fn to_session_config(self) -> SessionConfig {
+        SessionConfig {
+            chunk_size: self.chunk_size,
+            queue_capacity: self.queue_capacity,
+            max_message_size: self.max_message_size,
+            flow_window: self.flow_window,
+            max_partial_messages: self.max_partial_messages,
+            heartbeat_interval: self.heartbeat_interval,
+            heartbeat_timeout: self.heartbeat_timeout,
+        }
     }
 }

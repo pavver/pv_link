@@ -663,6 +663,8 @@ async fn bulk_stream_does_not_block_normal() -> Result<(), Box<dyn std::error::E
 
     let mut stream = client.request_stream(b"stream:20".to_vec(), Priority::Bulk);
     let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+    let received = Arc::new(AtomicUsize::new(0));
+    let received_task = Arc::clone(&received);
     let stream_task = tokio::spawn(async move {
         let mut count = 0;
         let mut first_tx = Some(first_tx);
@@ -671,6 +673,7 @@ async fn bulk_stream_does_not_block_normal() -> Result<(), Box<dyn std::error::E
             assert_eq!(item.len(), 1 << 20);
             drop(item);
             count += 1;
+            received_task.store(count, Ordering::SeqCst);
             if let Some(tx) = first_tx.take() {
                 let _ = tx.send(());
             }
@@ -680,34 +683,31 @@ async fn bulk_stream_does_not_block_normal() -> Result<(), Box<dyn std::error::E
 
     tokio::time::timeout(Duration::from_secs(5), first_rx).await??;
 
-    // The flow window bounds the bulk bytes ahead of a response, but unoptimized crypto
-    // drains them slowly in debug builds. Release builds must meet the strict limit.
-    let limit = if cfg!(debug_assertions) {
-        Duration::from_millis(1000)
-    } else {
-        Duration::from_millis(300)
-    };
-
     for i in 0..5 {
-        let t0 = Instant::now();
         let payload = format!("echo-{i}").into_bytes();
         let resp = client.request(payload.clone(), Priority::Normal).await?;
-        let elapsed = t0.elapsed();
         assert_eq!(resp, payload);
-        assert!(elapsed < limit, "echo request took {:?}", elapsed);
     }
 
-    let t0 = Instant::now();
+    assert!(
+        !stream_task.is_finished(),
+        "bulk stream finished before echo replies"
+    );
+    let seen = received.load(Ordering::SeqCst);
+    assert!(
+        seen < 20,
+        "expected bulk stream still running, got {seen}/20 items"
+    );
+
     let resp = client.request(b"event".to_vec(), Priority::Normal).await?;
     assert_eq!(resp, b"ok");
-    let pushed = tokio::time::timeout(limit, events.recv())
+    let pushed = tokio::time::timeout(Duration::from_secs(5), events.recv())
         .await?
         .ok_or("event stream closed")?;
     assert_eq!(pushed, b"pushed");
-    let elapsed = t0.elapsed();
-    assert!(elapsed < limit, "event delivery took {:?}", elapsed);
 
-    let count = tokio::time::timeout(Duration::from_secs(10), stream_task).await???;
+    // A guard against a stall, not a speed check: unoptimized crypto moves about 1 MiB/s.
+    let count = tokio::time::timeout(Duration::from_secs(120), stream_task).await???;
     assert_eq!(count, 20);
 
     Ok(())

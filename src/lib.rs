@@ -52,8 +52,6 @@ pub mod crypto;
 mod connection;
 #[cfg(feature = "ws")]
 mod link;
-#[cfg(feature = "ws")]
-mod mux;
 
 #[cfg(feature = "ws")]
 pub mod client;

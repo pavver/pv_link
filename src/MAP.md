@@ -8,7 +8,6 @@ The crate root: public API, errors, auth hooks and the runtime shim for native a
 - `runtime.rs` - spawn, sleep, timeout, time and the connection clock for tokio and wasm alike
 - `crypto/` - device key storage over the core's keys and Noise
 - `link/` - WebSocket links, native and browser, behind one trait
-- `mux/` - the outgoing mux of the core shared between a connection's tasks: lock, clock, wakeups
 - `connection/` - setup before and tasks after a connection is established
 - `client/` - client: server profile, endpoint choice, switching, requests and events
 - `server/` - server: accept a WebSocket, connection handle and incoming messages

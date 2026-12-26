@@ -1,20 +1,17 @@
-//! One established connection: reader task, writer task, heartbeat and RTT.
+//! One established connection: reader, writer and timer tasks driving `pv_link_core::session::Session`.
 
-use super::{ConnectionId, ConnectionLimits};
-use super::{RxCipher, TxCipher};
+use super::{CloseInfo, ConnectionId, ConnectionLimits, RxCipher, TxCipher};
 use crate::error::TransportError;
-use crate::frame::{
-    Assembled, ChunkHeader, ChunkKind, CloseReason, Message, Priority, Reassembler, encode_chunk,
-};
+use crate::frame::{ChunkKind, CloseReason, Message, Priority};
 use crate::link::{Link, LinkMessage};
-use crate::mux::Mux;
-use crate::runtime::{Clock, Duration, sleep, sleep_until, spawn_detached};
+use crate::runtime::{Clock, Duration, sleep_until, spawn_detached, timeout};
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
-use pv_link_core::Timestamp;
+use pv_link_core::mux::Push;
+use pv_link_core::session::{Event, Session, Transmit};
+use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 /// A complete inbound logical message (Ping / Pong / Close are handled by the core).
@@ -24,28 +21,37 @@ pub(crate) enum Inbound {
     TooLarge { kind: ChunkKind, id: u32 },
 }
 
-/// Why and by whom a connection was closed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CloseInfo {
-    pub reason: CloseReason,
-    /// `true` if the peer sent the `Close` frame.
-    pub by_peer: bool,
-}
-
 /// Shared state of an established connection.
 pub(crate) struct Core {
     id: ConnectionId,
-    mux: Mux,
+    session: Mutex<Session>,
     closed: CancellationToken,
-    close_info: Mutex<Option<CloseInfo>>,
     rtt: watch::Sender<Option<Duration>>,
     clock: Clock,
-    last_rx_ms: AtomicU64,
-    rx_count: AtomicU64,
     limits: ConnectionLimits,
+    writer_wake: Notify,
+    space: Notify,
+    timer_wake: Notify,
 }
 
 impl Core {
+    fn new(tx: TxCipher, rx: RxCipher, limits: ConnectionLimits, id: ConnectionId) -> Self {
+        let (rtt, _) = watch::channel(None);
+        let clock = Clock::start();
+        let session = Session::new(tx, rx, limits.to_session_config(), clock.now());
+        Self {
+            id,
+            session: Mutex::new(session),
+            closed: CancellationToken::new(),
+            rtt,
+            clock,
+            limits,
+            writer_wake: Notify::new(),
+            space: Notify::new(),
+            timer_wake: Notify::new(),
+        }
+    }
+
     /// Spawn the connection tasks over an established, authenticated link.
     pub(crate) fn start<L: Link>(
         link: L,
@@ -54,35 +60,25 @@ impl Core {
         limits: ConnectionLimits,
         id: ConnectionId,
     ) -> (Arc<Core>, mpsc::Receiver<Inbound>) {
-        let (rtt, _) = watch::channel(None);
-        let clock = Clock::start();
-        let core = Arc::new(Core {
-            id,
-            mux: Mux::new(
-                limits.chunk_size,
-                limits.queue_capacity,
-                limits.max_message_size,
-                limits.flow_window,
-                clock,
-            ),
-            closed: CancellationToken::new(),
-            close_info: Mutex::new(None),
-            rtt,
-            clock,
-            last_rx_ms: AtomicU64::new(0),
-            rx_count: AtomicU64::new(0),
-            limits,
-        });
+        let core = Arc::new(Self::new(tx, rx, limits, id));
         let (inbound_tx, inbound_rx) = mpsc::channel(limits.incoming_capacity.max(1));
         let (sink, stream) = link.split();
-        spawn_detached(writer(Arc::clone(&core), sink, tx));
-        spawn_detached(reader(Arc::clone(&core), stream, rx, inbound_tx));
-        spawn_detached(heartbeat(Arc::clone(&core)));
+        spawn_detached(writer(Arc::clone(&core), sink));
+        spawn_detached(reader(Arc::clone(&core), stream, inbound_tx));
+        spawn_detached(timer(Arc::clone(&core)));
         (core, inbound_rx)
     }
 
     pub(crate) fn id(&self) -> ConnectionId {
         self.id
+    }
+
+    fn push(&self, msg: Message) -> Result<Push, TransportError> {
+        let push = self.session.lock().push(msg)?;
+        if push == Push::Queued {
+            self.writer_wake.notify_one();
+        }
+        Ok(push)
     }
 
     /// Queue a data message, waiting for queue space.
@@ -93,9 +89,23 @@ impl Core {
         id: u32,
         payload: Vec<u8>,
     ) -> Result<(), TransportError> {
-        tokio::select! {
-            res = self.mux.send(kind, priority, id, payload) => res,
-            _ = self.closed.cancelled() => Err(TransportError::ConnectionLost),
+        let mut msg = Message {
+            kind,
+            priority,
+            id,
+            payload,
+        };
+        loop {
+            let mut notified = pin!(self.space.notified());
+            notified.as_mut().enable();
+            match self.push(msg)? {
+                Push::Queued => return Ok(()),
+                Push::Full(back) => msg = back,
+            }
+            tokio::select! {
+                _ = notified => {}
+                _ = self.closed.cancelled() => return Err(TransportError::ConnectionLost),
+            }
         }
     }
 
@@ -108,7 +118,16 @@ impl Core {
         id: u32,
         payload: Vec<u8>,
     ) -> Result<(), TransportError> {
-        self.mux.try_send(kind, priority, id, payload)
+        let msg = Message {
+            kind,
+            priority,
+            id,
+            payload,
+        };
+        match self.push(msg)? {
+            Push::Queued => Ok(()),
+            Push::Full(_) => Err(TransportError::BufferFull),
+        }
     }
 
     /// Queue a control frame ahead of data (non-blocking).
@@ -118,37 +137,34 @@ impl Core {
         id: u32,
         payload: &[u8],
     ) -> Result<(), TransportError> {
-        self.mux.send_control(kind, id, payload)
+        self.session.lock().send_control(kind, id, payload)?;
+        self.writer_wake.notify_one();
+        Ok(())
     }
 
     /// Graceful close: queued data is flushed, then `Close(reason)` is sent.
-    /// Forced after `heartbeat_timeout` if the peer does not read.
-    pub(crate) fn close(self: &Arc<Self>, reason: CloseReason) {
-        if self.closed.is_cancelled() || self.mux.is_closing() {
-            return;
-        }
-        self.record_close(reason, false);
-        self.mux.begin_close();
-        let core = Arc::clone(self);
-        spawn_detached(async move {
-            tokio::select! {
-                _ = core.closed.cancelled() => {}
-                _ = sleep(core.limits.heartbeat_timeout) => {
-                    tracing::debug!(connection = %core.id, "graceful close timed out");
-                    core.terminate();
-                }
-            }
-        });
+    /// Flushing is cut off after `heartbeat_timeout` if the peer does not read; sending the final
+    /// `Close` and closing the link get one more `heartbeat_timeout`.
+    pub(crate) fn close(&self, reason: CloseReason) {
+        self.session.lock().close(reason, self.clock.now());
+        self.writer_wake.notify_one();
+        self.timer_wake.notify_one();
+        self.space.notify_waiters();
     }
 
     /// Immediate close without flushing.
+    #[cfg(test)]
     pub(crate) fn abort(&self, reason: CloseReason) {
-        self.record_close(reason, false);
-        self.terminate();
+        let is_closed = {
+            let mut session = self.session.lock();
+            session.abort(reason);
+            session.is_closed()
+        };
+        self.sync_closed(is_closed);
     }
 
     pub(crate) fn is_open(&self) -> bool {
-        !self.closed.is_cancelled() && !self.mux.is_closing()
+        self.session.lock().is_open()
     }
 
     pub(crate) async fn closed(&self) {
@@ -156,7 +172,7 @@ impl Core {
     }
 
     pub(crate) fn close_info(&self) -> Option<CloseInfo> {
-        *self.close_info.lock()
+        self.session.lock().close_info()
     }
 
     pub(crate) fn rtt(&self) -> watch::Receiver<Option<Duration>> {
@@ -167,222 +183,347 @@ impl Core {
         &self.limits
     }
 
-    fn record_close(&self, reason: CloseReason, by_peer: bool) {
-        let mut info = self.close_info.lock();
-        if info.is_none() {
-            *info = Some(CloseInfo { reason, by_peer });
+    fn link_lost(&self) {
+        let is_closed = {
+            let mut session = self.session.lock();
+            session.link_lost();
+            session.is_closed()
+        };
+        self.sync_closed(is_closed);
+    }
+
+    fn poll_transmit(&self) -> (Result<Option<Transmit>, pv_link_core::Error>, bool) {
+        let (tx, is_closed) = {
+            let mut session = self.session.lock();
+            let tx = session.poll_transmit(self.clock.now());
+            (tx, session.is_closed())
+        };
+        self.sync_closed(is_closed);
+        if let Ok(Some(Transmit::Chunk { freed: true, .. })) = &tx {
+            self.space.notify_waiters();
         }
+        (tx, is_closed)
     }
 
-    fn terminate(&self) {
-        self.closed.cancel();
-        self.mux.shutdown();
-    }
-
-    fn now_ms(&self) -> u64 {
-        self.clock.now().as_micros() / 1000
-    }
-
-    fn touch_rx(&self) {
-        self.last_rx_ms.store(self.now_ms(), Ordering::Relaxed);
-        self.rx_count.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn rx_count(&self) -> u64 {
-        self.rx_count.load(Ordering::Relaxed)
+    /// Cancel `closed` and wake all waiters once the session has terminated.
+    fn sync_closed(&self, is_closed: bool) {
+        if is_closed {
+            self.closed.cancel();
+            self.space.notify_waiters();
+            self.writer_wake.notify_one();
+        }
     }
 }
 
-async fn writer<S>(core: Arc<Core>, mut sink: S, mut tx: TxCipher)
+async fn writer<S>(core: Arc<Core>, mut sink: S)
 where
     S: futures_util::Sink<LinkMessage, Error = TransportError> + Unpin,
 {
     loop {
-        if let Some(chunk) = core.mux.next_chunk() {
-            let sealed = match tx.seal(&chunk) {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!(connection = %core.id, error = %e, "encrypt failed");
-                    break;
-                }
-            };
-            let sent = tokio::select! {
-                res = sink.send(LinkMessage::Binary(sealed)) => res,
-                _ = core.closed.cancelled() => break,
-            };
-            if sent.is_err() {
+        let mut wake = pin!(core.writer_wake.notified());
+        wake.as_mut().enable();
+        let (tx, is_closed) = core.poll_transmit();
+        match tx {
+            Err(e) => {
+                tracing::warn!(connection = %core.id, error = %e, "encrypt failed");
                 break;
             }
-            continue;
-        }
-        if core.mux.is_closing() && core.mux.is_drained() {
-            let reason = core.close_info().map_or(CloseReason::Normal, |i| i.reason);
-            let header = ChunkHeader::new(ChunkKind::Close, Priority::RealTime, 0, true);
-            // A peer that stops reading must not keep the socket alive: the graceful
-            // close timer cancels `closed`.
-            let finish = async {
-                match tx.seal(&encode_chunk(&header, &[reason as u8])) {
-                    Ok(sealed) => {
-                        if let Err(e) = sink.send(LinkMessage::Binary(sealed)).await {
-                            tracing::debug!(error = %e, "failed to send close");
-                        }
-                    }
-                    Err(e) => tracing::debug!(error = %e, "failed to seal close"),
+            Ok(Some(Transmit::Chunk { bytes, .. })) => {
+                let sent = tokio::select! {
+                    res = sink.send(LinkMessage::Binary(bytes)) => res,
+                    _ = core.closed.cancelled() => break,
+                };
+                if sent.is_err() {
+                    core.link_lost();
+                    break;
                 }
-                if let Err(e) = sink.close().await {
-                    tracing::debug!(error = %e, "failed to close the link");
-                }
-            };
-            tokio::select! {
-                _ = finish => {}
-                _ = core.closed.cancelled() => {}
             }
-            break;
-        }
-        tokio::select! {
-            _ = core.mux.writer_notified() => {}
-            _ = core.closed.cancelled() => break,
+            Ok(Some(Transmit::Last(bytes))) => {
+                finish(&core, &mut sink, bytes).await;
+                break;
+            }
+            Ok(None) => {
+                if is_closed {
+                    break;
+                }
+                tokio::select! {
+                    _ = wake => {}
+                    _ = core.closed.cancelled() => break,
+                }
+            }
         }
     }
     tracing::trace!(connection = %core.id, "writer finished");
-    core.terminate();
 }
 
-async fn reader<S>(core: Arc<Core>, mut stream: S, mut rx: RxCipher, inbound: mpsc::Sender<Inbound>)
+/// Send the final `Close` and close the link, bounded by `heartbeat_timeout`.
+async fn finish<S>(core: &Core, sink: &mut S, bytes: Vec<u8>)
+where
+    S: futures_util::Sink<LinkMessage, Error = TransportError> + Unpin,
+{
+    let finish = async {
+        if let Err(e) = sink.send(LinkMessage::Binary(bytes)).await {
+            tracing::debug!(error = %e, "failed to send close");
+        }
+        if let Err(e) = sink.close().await {
+            tracing::debug!(error = %e, "failed to close the link");
+        }
+    };
+    if timeout(core.limits.heartbeat_timeout, finish)
+        .await
+        .is_err()
+    {
+        tracing::debug!(connection = %core.id, "graceful close timed out");
+    }
+}
+
+async fn reader<S>(core: Arc<Core>, mut stream: S, inbound: mpsc::Sender<Inbound>)
 where
     S: futures_util::Stream<Item = Result<LinkMessage, TransportError>> + Unpin,
 {
-    let mut reassembler = Reassembler::new(
-        core.limits.max_message_size,
-        core.limits.max_partial_messages,
-    );
     loop {
         let msg = tokio::select! {
             msg = stream.next() => msg,
             _ = core.closed.cancelled() => break,
         };
-        let data = match msg {
-            Some(Ok(LinkMessage::Binary(data))) => data,
-            Some(Ok(LinkMessage::Text(_))) => {
-                tracing::warn!(connection = %core.id, "unexpected text message");
-                core.abort(CloseReason::ProtocolError);
-                break;
-            }
+        let msg = match msg {
+            Some(Ok(msg)) => msg,
             Some(Err(e)) => {
                 tracing::debug!(connection = %core.id, error = %e, "link error");
+                core.link_lost();
                 break;
             }
-            None => break,
+            None => {
+                core.link_lost();
+                break;
+            }
         };
-        core.touch_rx();
-        match handle_chunk(&core, &mut rx, &mut reassembler, &data) {
-            Ok(Some(item)) => {
-                let delivered = tokio::select! {
-                    res = inbound.send(item) => res.is_ok(),
-                    _ = core.closed.cancelled() => false,
-                };
-                if !delivered {
-                    break;
-                }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                tracing::warn!(connection = %core.id, error = %e, "closing connection");
-                core.abort(CloseReason::ProtocolError);
-                break;
-            }
+        let (result, events, is_closed) = {
+            let mut session = core.session.lock();
+            let result = session.on_message(msg, core.clock.now());
+            let events: Vec<Event> = std::iter::from_fn(|| session.poll_event()).collect();
+            (result, events, session.is_closed())
+        };
+        core.sync_closed(is_closed);
+        if let Err(e) = result {
+            tracing::warn!(connection = %core.id, error = %e, "closing connection");
         }
-        if core.closed.is_cancelled() {
+        core.writer_wake.notify_one();
+        core.timer_wake.notify_one();
+        if !deliver_events(&core, &inbound, events).await {
+            core.link_lost();
+            break;
+        }
+        if is_closed {
             break;
         }
     }
     tracing::trace!(connection = %core.id, "reader finished");
-    core.terminate();
 }
 
-fn handle_chunk(
-    core: &Core,
-    rx: &mut RxCipher,
-    reassembler: &mut Reassembler,
-    data: &[u8],
-) -> Result<Option<Inbound>, TransportError> {
-    let plain = rx.open(data)?;
-    let (header, payload) = ChunkHeader::parse(&plain)?;
-    match header.kind {
-        ChunkKind::Ping => {
-            core.send_control(ChunkKind::Pong, 0, payload)?;
-            Ok(None)
+async fn deliver_events(core: &Core, inbound: &mpsc::Sender<Inbound>, events: Vec<Event>) -> bool {
+    for event in events {
+        if let Some(item) = to_inbound(core, event)
+            && !send_inbound(core, inbound, item).await
+        {
+            return false;
         }
-        ChunkKind::Pong => {
-            if let Some(ts) = payload.first_chunk::<8>() {
-                let sent = u64::from_le_bytes(*ts);
-                let rtt = Duration::from_millis(core.now_ms().saturating_sub(sent));
-                core.rtt.send_replace(Some(rtt));
-            }
-            Ok(None)
+    }
+    true
+}
+
+/// Turn a session event into what the application receives; RTT and close are handled here.
+fn to_inbound(core: &Core, event: Event) -> Option<Inbound> {
+    match event {
+        Event::Message(msg) => Some(Inbound::Message(msg)),
+        Event::TooLarge { kind, id } => Some(Inbound::TooLarge { kind, id }),
+        Event::Rtt(d) => {
+            core.rtt.send_replace(Some(d));
+            None
         }
-        ChunkKind::Close => {
-            let reason = CloseReason::from_u8(payload.first().copied().unwrap_or(0));
-            tracing::debug!(connection = %core.id, ?reason, "peer closed connection");
-            core.record_close(reason, true);
-            core.terminate();
-            Ok(None)
+        Event::Closed(Some(info)) if info.by_peer => {
+            tracing::debug!(connection = %core.id, reason = ?info.reason, "peer closed connection");
+            None
         }
-        ChunkKind::Auth => Err(TransportError::Protocol(
-            "auth chunk after authentication".into(),
-        )),
-        ChunkKind::WindowUpdate => {
-            let len = payload
-                .first_chunk::<4>()
-                .map(|b| u32::from_le_bytes(*b))
-                .ok_or_else(|| TransportError::Protocol("short window update".into()))?;
-            core.mux.release(len)?;
-            Ok(None)
-        }
-        _ => Ok({
-            if !header.kind.is_control() && header.priority.is_flow_controlled() {
-                // Acknowledge on receipt: the window bounds bytes in transit, while a slow
-                // consumer is handled by the bounded inbound channel.
-                core.mux.record_received(payload.len());
-            }
-            match reassembler.feed(header, payload)? {
-                Some(Assembled::Message(msg)) => Some(Inbound::Message(msg)),
-                Some(Assembled::TooLarge { kind, id, .. }) => Some(Inbound::TooLarge { kind, id }),
-                None => None,
-            }
-        }),
+        Event::Closed(_) => None,
     }
 }
 
-async fn heartbeat(core: Arc<Core>) {
-    let interval = core.limits.heartbeat_interval;
-    let timeout = core.limits.heartbeat_timeout;
+async fn send_inbound(core: &Core, inbound: &mpsc::Sender<Inbound>, item: Inbound) -> bool {
+    tokio::select! {
+        res = inbound.send(item) => res.is_ok(),
+        _ = core.closed.cancelled() => false,
+    }
+}
+
+async fn timer(core: Arc<Core>) {
     loop {
-        let seen = core.rx_count();
-        let last_ms = core.last_rx_ms.load(Ordering::Relaxed);
-        let last = Timestamp::from_micros(last_ms.saturating_mul(1000));
-        let deadline = core.clock.instant(last) + interval;
-        tokio::select! {
-            _ = sleep_until(deadline) => {}
+        let mut wake = pin!(core.timer_wake.notified());
+        wake.as_mut().enable();
+        let Some(deadline) = core.session.lock().next_timeout() else {
+            return;
+        };
+        let expired = tokio::select! {
+            _ = sleep_until(core.clock.instant(deadline)) => true,
+            _ = wake => false,
             _ = core.closed.cancelled() => return,
-        }
-        if core.rx_count() != seen {
+        };
+        if !expired {
             continue;
         }
-        if core
-            .send_control(ChunkKind::Ping, 0, &core.now_ms().to_le_bytes())
-            .is_err()
+        let (is_closed, info) = {
+            let mut session = core.session.lock();
+            session.on_timeout(core.clock.now());
+            (session.is_closed(), session.close_info())
+        };
+        core.sync_closed(is_closed);
+        if is_closed
+            && let Some(info) = info
+            && info.reason == CloseReason::Timeout
         {
-            return;
-        }
-        tokio::select! {
-            _ = sleep(timeout) => {}
-            _ = core.closed.cancelled() => return,
-        }
-        if core.rx_count() == seen {
             tracing::debug!(connection = %core.id, "heartbeat timeout");
-            core.abort(CloseReason::Timeout);
+        }
+        core.writer_wake.notify_one();
+        if is_closed {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pv_link_core::crypto::{Keypair, NoiseHandshake};
+
+    fn test_core(chunk_size: usize, queue_capacity: usize) -> Result<Arc<Core>, TransportError> {
+        Ok(test_pair(chunk_size, queue_capacity)?.0)
+    }
+
+    /// A connection core and the peer's session on the other end of the same Noise handshake.
+    fn test_pair(
+        chunk_size: usize,
+        queue_capacity: usize,
+    ) -> Result<(Arc<Core>, Session), TransportError> {
+        let client_key = Keypair::generate()?;
+        let server_key = Keypair::generate()?;
+        let mut init = NoiseHandshake::initiator(&client_key)?;
+        let mut resp = NoiseHandshake::responder(&server_key)?;
+        let m1 = init.write()?;
+        resp.read(&m1)?;
+        let m2 = resp.write()?;
+        init.read(&m2)?;
+        let m3 = init.write()?;
+        resp.read(&m3)?;
+        let (tx, rx) = init.into_transport()?;
+        let (peer_tx, peer_rx) = resp.into_transport()?;
+        let limits = ConnectionLimits {
+            chunk_size,
+            max_message_size: 1 << 20,
+            max_partial_messages: 8,
+            queue_capacity,
+            incoming_capacity: 8,
+            flow_window: 0,
+            heartbeat_interval: Duration::from_secs(30),
+            heartbeat_timeout: Duration::from_secs(10),
+        };
+        let core = Arc::new(Core::new(
+            TxCipher::Noise(tx),
+            RxCipher::Noise(rx),
+            limits,
+            ConnectionId::next(),
+        ));
+        let peer = Session::new(
+            TxCipher::Noise(peer_tx),
+            RxCipher::Noise(peer_rx),
+            limits.to_session_config(),
+            core.clock.now(),
+        );
+        Ok((core, peer))
+    }
+
+    #[tokio::test]
+    async fn a_dropped_inbound_receiver_ends_the_connection() -> Result<(), TransportError> {
+        let (core, mut peer) = test_pair(64, 4)?;
+        let msg = Message {
+            kind: ChunkKind::Event,
+            priority: Priority::Normal,
+            id: 0,
+            payload: b"hi".to_vec(),
+        };
+        peer.push(msg)?;
+        let Some(Transmit::Chunk { bytes, .. }) = peer.poll_transmit(core.clock.now())? else {
+            panic!("the peer should send one data chunk");
+        };
+        let link = futures_util::stream::iter([Ok(LinkMessage::Binary(bytes))])
+            .chain(futures_util::stream::pending());
+        let (inbound_tx, inbound_rx) = mpsc::channel(1);
+        drop(inbound_rx);
+        reader(Arc::clone(&core), link, inbound_tx).await;
+        assert!(core.closed.is_cancelled());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn send_waits_for_space() -> Result<(), TransportError> {
+        let core = test_core(4, 2)?;
+        core.send(ChunkKind::Event, Priority::Normal, 0, vec![0; 8])
+            .await?;
+        let waiter = {
+            let core = Arc::clone(&core);
+            tokio::spawn(async move {
+                core.send(ChunkKind::Event, Priority::Normal, 0, vec![1; 4])
+                    .await
+            })
+        };
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        let (first, _) = core.poll_transmit();
+        assert!(first?.is_some());
+        let (second, _) = core.poll_transmit();
+        assert!(second?.is_some());
+        waiter
+            .await
+            .map_err(|e| TransportError::Protocol(e.to_string()))??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn abort_fails_waiting_senders() -> Result<(), TransportError> {
+        let core = test_core(4, 1)?;
+        core.send(ChunkKind::Event, Priority::Normal, 0, vec![0; 4])
+            .await?;
+        let waiter = {
+            let core = Arc::clone(&core);
+            tokio::spawn(async move {
+                core.send(ChunkKind::Event, Priority::Normal, 0, vec![1; 4])
+                    .await
+            })
+        };
+        tokio::task::yield_now().await;
+        core.abort(CloseReason::Normal);
+        let res = waiter
+            .await
+            .map_err(|e| TransportError::Protocol(e.to_string()))?;
+        assert_eq!(res, Err(TransportError::ConnectionLost));
+        Ok(())
+    }
+
+    #[test]
+    fn a_closing_connection_is_no_longer_open() -> Result<(), TransportError> {
+        let core = test_core(4, 1)?;
+        assert!(core.is_open());
+        core.close(CloseReason::Normal);
+        assert!(!core.is_open());
+        Ok(())
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn try_send_returns_buffer_full_when_queue_is_full() -> Result<(), TransportError> {
+        let core = test_core(4, 1)?;
+        core.try_send(ChunkKind::Event, Priority::Normal, 0, vec![0; 4])?;
+        let res = core.try_send(ChunkKind::Event, Priority::Normal, 0, vec![1; 4]);
+        assert_eq!(res, Err(TransportError::BufferFull));
+        Ok(())
     }
 }

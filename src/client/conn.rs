@@ -67,7 +67,7 @@ impl ClientConn {
     }
 
     pub(crate) fn close(&self, reason: CloseReason) {
-        Arc::clone(&self.core).close(reason);
+        self.core.close(reason);
     }
 
     pub(crate) async fn closed(&self) {
