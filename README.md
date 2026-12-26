@@ -41,6 +41,12 @@ WebSocket (tokio-tungstenite / gloo-net)
 | `blocking` | no | blocking `std::net` client (native only, no tokio runtime required); implies `crypto` |
 | `insecure-plain` | no | unencrypted channel, tests only |
 
+## Browser tests
+
+`tools/browser-test.sh` runs the wasm32 client in headless Chrome against a native peer
+(`examples/browser_peer.rs`). It needs `wasm-bindgen-cli` matching the locked `wasm-bindgen`, a
+Chrome or Chromium binary in `CHROME_BIN` and its matching chromedriver in `CHROMEDRIVER`.
+
 ## Use
 
 ```rust,ignore

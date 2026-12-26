@@ -57,12 +57,23 @@ web-time = "1.1.0"
 tokio = { version = "1.55.0", features = ["full", "test-util"] }
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3.81"
+
+[[example]]
+name = "browser_peer"
+required-features = ["server"]
+
 [[test]]
 name = "integration"
 required-features = ["server"]
 
 [[test]]
 name = "backoff_tests"
+required-features = ["ws"]
+
+[[test]]
+name = "browser"
 required-features = ["ws"]
 
 [[test]]

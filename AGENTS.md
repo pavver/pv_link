@@ -33,7 +33,10 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo clippy --all-targets --features server -- -D warnings
 cargo clippy --all-targets --no-default-features -- -D warnings
 cargo clippy --all-targets --no-default-features --features crypto -- -D warnings
+cargo clippy --all-targets --no-default-features --features blocking -- -D warnings
 cargo clippy --target wasm32-unknown-unknown -- -D warnings
+cargo clippy --target wasm32-unknown-unknown --test browser -- -D warnings
+CHROME_BIN=... CHROMEDRIVER=... tools/browser-test.sh   # the browser client in headless Chromium
 ```
 
 - A bug fix starts with a test that fails for that bug.

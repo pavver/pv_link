@@ -2,3 +2,4 @@
 Cargo.lock
 /.metrics
 /mutants.out*
+/webdriver.json
