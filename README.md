@@ -19,7 +19,7 @@ WebSocket (tokio-tungstenite / gloo-net)
 |---|---|
 | Native (tokio): client and server | works |
 | Browser (wasm, `gloo-net`): client | works |
-| Blocking (`std::net`, feature `blocking`): client | works (host-tested against tokio server; ESP-IDF base) |
+| Blocking (`std::net`, feature `blocking`): client | works: tested on the host against the tokio server, checked for `xtensa-esp32s3-espidf` |
 | ESP-IDF: LAN server | planned |
 
 ## Features

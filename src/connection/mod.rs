@@ -38,7 +38,6 @@ use crate::frame::{Limits, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE};
 use pv_link_core::session::SessionConfig;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Process-unique identifier of one physical connection.
@@ -47,8 +46,12 @@ pub struct ConnectionId(pub u64);
 
 impl ConnectionId {
     pub(crate) fn next() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+        // A lock, not AtomicU64: 32-bit targets such as the ESP32's Xtensa have no 64-bit atomics.
+        static NEXT: parking_lot::Mutex<u64> = parking_lot::Mutex::new(1);
+        let mut next = NEXT.lock();
+        let id = *next;
+        *next += 1;
+        Self(id)
     }
 }
 

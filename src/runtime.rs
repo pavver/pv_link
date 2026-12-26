@@ -6,10 +6,12 @@ use std::future::Future;
 use std::pin::Pin;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use tokio::time::{Duration, Instant, sleep, sleep_until, timeout};
+pub use std::time::Duration;
+#[cfg(all(feature = "ws", not(target_arch = "wasm32")))]
+pub use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 /// Spawn a background task on the current runtime.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "ws", not(target_arch = "wasm32")))]
 pub fn spawn<F>(f: F) -> tokio::task::JoinHandle<F::Output>
 where
     F: Future + Send + 'static,

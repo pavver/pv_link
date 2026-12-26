@@ -15,7 +15,7 @@ default = ["ws", "crypto"]
 # Noise XX, device / server keys, fingerprints and key stores.
 crypto = ["dep:zeroize", "dep:parking_lot", "dep:tracing"]
 # WebSocket client (native and wasm32). Device keys are mandatory, so `ws` implies `crypto`.
-ws = ["crypto", "dep:tokio-util", "dep:url", "dep:futures-util", "dep:tokio-tungstenite", "dep:gloo-net"]
+ws = ["crypto", "dep:tokio", "dep:tokio-util", "dep:url", "dep:futures-util", "dep:tokio-tungstenite", "dep:gloo-net"]
 # Server side (native only).
 server = ["ws"]
 # Blocking std::net client (native only, no tokio runtime required); implies `crypto`.
@@ -41,12 +41,12 @@ pv_link_core = { git = "https://github.com/pavver/pv_link_core", branch = "main"
 zeroize = { version = "1.9.2", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-tokio = { version = "1.55.0", features = ["sync", "macros", "time", "rt"] }
+tokio = { version = "1.55.0", features = ["sync", "macros", "time", "rt"], optional = true }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-native-roots"], optional = true }
 getrandom = { version = "0.4", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-tokio = { version = "1.55.0", features = ["sync", "macros"] }
+tokio = { version = "1.55.0", features = ["sync", "macros"], optional = true }
 getrandom = { version = "0.4", features = ["wasm_js"] }
 gloo-net = { version = "0.8.0", features = ["websocket"], optional = true }
 wasm-bindgen-futures = "0.4.81"

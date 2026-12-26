@@ -145,6 +145,8 @@ impl Session {
   тіком для пробудження записів), запис усіх готових `poll_transmit`, зворотний тиск на `Condvar`,
   спільний маршрутизатор за парністю `id` (`connection/routing.rs`). Перепідключення лишається на
   прошивці.
+  Збірка `blocking` не тягне tokio; перевірка під S3:
+  `cargo +esp check --target xtensa-esp32s3-espidf -Zbuild-std=std,panic_abort --no-default-features --features blocking`.
 - **Сервер у локальній мережі.** До 4 з'єднань. Кандидат — WebSocket у вбудованому `httpd`
   ESP-IDF (`EspHttpServer::ws_handler`, `CONFIG_HTTPD_WS_SUPPORT`): той самий порт 80 віддає
   статичні файли інтерфейсу. Запасний варіант — свій сервер на `std::net`. Вибір — після
