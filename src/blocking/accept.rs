@@ -1,6 +1,6 @@
 //! Server configuration, synchronous auth hook, and blocking `ServerSetup` driver.
 
-use super::conn::{BlockingConnection, build_shared};
+use super::conn::{BlockingConnection, build_shared, connection_thread};
 use super::io::io_loop;
 use super::link::{FrameLink, drive_until};
 use super::pushed::{FrameFeeder, FrameSink, pushed_pair};
@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 use pv_link_core::ids::Role;
 use pv_link_core::setup::{Established, ServerNext, ServerSetup};
 use std::sync::{Arc, mpsc};
-use std::thread::{self, JoinHandle};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Which authentication message the client sent during blocking server setup.
@@ -78,6 +78,9 @@ pub struct BlockingServerConfig {
     pub handshake_timeout: Duration,
     /// Capacity of the bounded frame queue fed by [`FrameFeeder`](super::FrameFeeder).
     pub incoming_frame_capacity: usize,
+    /// Stack size of the connection's thread in bytes; `None` takes the platform default, which on
+    /// ESP-IDF (3 KiB) is too small for the Noise handshake.
+    pub thread_stack: Option<usize>,
 }
 
 impl BlockingServerConfig {
@@ -92,6 +95,7 @@ impl BlockingServerConfig {
             limits: ConnectionLimits::default(),
             handshake_timeout: Duration::from_secs(10),
             incoming_frame_capacity: 64,
+            thread_stack: None,
             protocol_name: protocol_name.into(),
             protocol_version: protocol_version.into(),
         };
@@ -187,8 +191,7 @@ impl BlockingConnection {
         let (feeder, mut link) = pushed_pair(sink, config.incoming_frame_capacity);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (handle_tx, handle_rx) = mpsc::sync_channel::<JoinHandle<()>>(1);
-        let handle = thread::Builder::new()
-            .name(format!("pv-link-{id}"))
+        let handle = connection_thread(id, config.thread_stack)
             .spawn(move || {
                 let deadline = Instant::now() + config.handshake_timeout;
                 let done = match run_server_setup(&mut link, &config, &mut auth, deadline) {

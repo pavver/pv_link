@@ -281,6 +281,15 @@ impl std::fmt::Debug for BlockingConnection {
     }
 }
 
+/// The builder of a connection's own thread: named after it, with `stack` bytes when given.
+pub(super) fn connection_thread(id: ConnectionId, stack: Option<usize>) -> thread::Builder {
+    let builder = thread::Builder::new().name(format!("pv-link-{id}"));
+    match stack {
+        Some(bytes) => builder.stack_size(bytes),
+        None => builder,
+    }
+}
+
 pub(super) fn build_shared(
     id: ConnectionId,
     role: Role,
@@ -317,8 +326,7 @@ impl BlockingConnection {
         let id = ConnectionId::next();
         let (shared, peer_key, auth_payload) = build_shared(id, Role::Dialer, done, config.limits);
         let io_shared = Arc::clone(&shared);
-        let handle = thread::Builder::new()
-            .name(format!("pv-link-{id}"))
+        let handle = connection_thread(id, config.thread_stack)
             .spawn(move || io_loop(io_shared, ws))
             .map_err(|e| TransportError::ConnectionFailed(format!("spawn io thread: {e}")))?;
         Ok(Self {

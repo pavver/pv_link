@@ -28,6 +28,9 @@ pub struct BlockingConfig {
     pub connect_timeout: Duration,
     /// Version exchange + Noise XX + authentication + settings timeout.
     pub handshake_timeout: Duration,
+    /// Stack size of the connection's thread in bytes; `None` takes the platform default, which on
+    /// ESP-IDF (3 KiB) is too small for the Noise handshake.
+    pub thread_stack: Option<usize>,
 }
 
 impl BlockingConfig {
@@ -45,6 +48,7 @@ impl BlockingConfig {
             limits: ConnectionLimits::default(),
             connect_timeout: Duration::from_secs(10),
             handshake_timeout: Duration::from_secs(10),
+            thread_stack: None,
         };
         config.validate()?;
         Ok(config)
