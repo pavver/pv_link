@@ -1,11 +1,39 @@
 //! Link I/O around the core's setup machines: reading one message, giving up on a link,
 //! and checking protocol names.
 
+#[cfg(any(
+    all(feature = "server", not(target_arch = "wasm32")),
+    all(feature = "blocking", not(target_arch = "wasm32"))
+))]
+use crate::crypto::PublicKey;
 use crate::error::TransportError;
 #[cfg(feature = "ws")]
 use crate::link::{Link, LinkMessage};
 #[cfg(feature = "ws")]
 use futures_util::{SinkExt, StreamExt};
+#[cfg(any(
+    all(feature = "server", not(target_arch = "wasm32")),
+    all(feature = "blocking", not(target_arch = "wasm32"))
+))]
+use pv_link_core::setup::SetupError;
+
+/// Convert a server setup step result, tracing auth rejections with the peer's key.
+#[cfg(any(
+    all(feature = "server", not(target_arch = "wasm32")),
+    all(feature = "blocking", not(target_arch = "wasm32"))
+))]
+pub(crate) fn finish_server_step(
+    step: Result<(), SetupError>,
+    peer: Option<PublicKey>,
+) -> Result<(), TransportError> {
+    if let Err(error) = step {
+        if let (SetupError::Rejected { .. }, Some(peer)) = (&error, peer) {
+            tracing::debug!(peer = %peer, "authentication rejected");
+        }
+        return Err(error.into());
+    }
+    Ok(())
+}
 
 /// Close a link whose setup failed; the setup error is what the caller reports.
 #[cfg(feature = "ws")]

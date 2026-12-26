@@ -4,8 +4,8 @@ mod common;
 
 use common::{RawServer, start_raw_server};
 use pv_link::{
-    AcceptAll, BlockingClient, BlockingConfig, CloseInfo, CloseReason, Incoming, Keypair, NoAuth,
-    Priority, ServerConfig, ServerConnection, TransportError,
+    AcceptAll, BlockingConfig, BlockingConnection, CloseInfo, CloseReason, Incoming, Keypair,
+    NoAuth, Priority, ServerConfig, ServerConnection, TransportError,
 };
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -39,11 +39,11 @@ async fn accept_one(
 
 fn spawn_client<T: Send + 'static>(
     cfg: BlockingConfig,
-    run: impl FnOnce(BlockingClient) -> Result<T, TransportError> + Send + 'static,
+    run: impl FnOnce(BlockingConnection) -> Result<T, TransportError> + Send + 'static,
 ) -> Result<JoinHandle<Result<T, TransportError>>, TransportError> {
     let device = Keypair::generate()?;
     Ok(std::thread::spawn(move || {
-        let client = BlockingClient::connect(cfg, &device, NoAuth)?;
+        let client = BlockingConnection::connect(cfg, &device, NoAuth)?;
         run(client)
     }))
 }
@@ -235,7 +235,8 @@ async fn wrong_pinned_key_fails_setup() -> TestResult {
     let device = Keypair::generate()?;
 
     let res =
-        tokio::task::spawn_blocking(move || BlockingClient::connect(cfg, &device, NoAuth)).await?;
+        tokio::task::spawn_blocking(move || BlockingConnection::connect(cfg, &device, NoAuth))
+            .await?;
     assert!(
         matches!(res, Err(TransportError::ServerKeyMismatch { .. })),
         "{res:?}"
@@ -254,8 +255,8 @@ async fn heartbeat_keeps_idle_connection_open() -> TestResult {
     })
     .await?;
     let mut cfg = client_config(&server)?;
-    cfg.heartbeat_interval = client_interval;
-    cfg.heartbeat_timeout = timeout;
+    cfg.limits.heartbeat_interval = client_interval;
+    cfg.limits.heartbeat_timeout = timeout;
 
     let client_thread = spawn_client(cfg, move |client| {
         std::thread::sleep(client_interval * 3);
@@ -317,7 +318,7 @@ async fn request_timeout_sends_cancel_to_server() -> TestResult {
 async fn oversized_messages_are_refused_or_dropped_without_closing() -> TestResult {
     let mut server = server_with(|_| {}).await?;
     let mut cfg = client_config(&server)?;
-    cfg.max_message_size = 1024;
+    cfg.limits.max_message_size = 1024;
     let (stage_tx, stage_rx) = std::sync::mpsc::sync_channel::<()>(1);
 
     let client_thread = spawn_client(cfg, move |client| {

@@ -83,3 +83,7 @@ required-features = ["server"]
 [[test]]
 name = "blocking"
 required-features = ["server", "blocking"]
+
+[[test]]
+name = "blocking_server"
+required-features = ["ws", "blocking"]

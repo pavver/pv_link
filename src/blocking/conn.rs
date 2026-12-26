@@ -1,10 +1,10 @@
-//! Blocking `std::net` client handle, responder, shared session state and backpressure.
+//! Blocking `pv_link` connection handle, responder, shared session state and backpressure.
 
 use super::io::io_loop;
 use super::setup::{BlockingAuth, BlockingConfig, dial_and_setup};
 use crate::connection::routing::Incoming;
 use crate::connection::table::RequestTable;
-use crate::connection::{CloseInfo, ConnectionId, unclaimed};
+use crate::connection::{CloseInfo, ConnectionId, ConnectionLimits, unclaimed};
 use crate::crypto::{Keypair, PublicKey};
 use crate::error::TransportError;
 use crate::frame::{ChunkKind, CloseReason, ErrorCode, Message, Priority};
@@ -12,6 +12,7 @@ use parking_lot::{Condvar, Mutex, MutexGuard};
 use pv_link_core::ids::Role;
 use pv_link_core::mux::Push;
 use pv_link_core::session::Session;
+use pv_link_core::setup::Established;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -46,6 +47,7 @@ type PendingSender = mpsc::SyncSender<Result<Vec<u8>, TransportError>>;
 
 pub(super) struct Shared {
     pub(super) id: ConnectionId,
+    pub(super) role: Role,
     pub(super) session: Mutex<Session>,
     pub(super) space: Condvar,
     pub(super) clock: BlockingClock,
@@ -58,19 +60,22 @@ pub(super) struct Shared {
 
 impl Shared {
     pub(super) fn new(
+        id: ConnectionId,
+        role: Role,
         session: Session,
         clock: BlockingClock,
         max_message_size: usize,
         incoming_capacity: usize,
     ) -> Arc<Self> {
         Arc::new(Self {
-            id: ConnectionId::next(),
+            id,
+            role,
             session: Mutex::new(session),
             space: Condvar::new(),
             clock,
             max_message_size,
             incoming_capacity: incoming_capacity.max(1),
-            table: Mutex::new(RequestTable::new(Role::Dialer)),
+            table: Mutex::new(RequestTable::new(role)),
             inflight: Mutex::new(HashMap::new()),
             incoming_tx: Mutex::new(None),
         })
@@ -195,7 +200,7 @@ impl Drop for CancelGuard<'_> {
     }
 }
 
-/// Cheap, cloneable handle for answering incoming server requests on a [`BlockingClient`].
+/// Cheap, cloneable handle for answering incoming peer requests on a [`BlockingConnection`].
 #[derive(Clone)]
 pub struct BlockingResponder {
     shared: Arc<Shared>,
@@ -257,26 +262,51 @@ impl BlockingResponder {
     }
 }
 
-/// Blocking (`std::net`) `pv_link` client owning one connection and its I/O thread.
+/// Blocking `pv_link` connection (client or server) owning one session and its I/O thread.
 ///
-/// Dropping the client initiates a graceful close and joins the I/O thread.
-pub struct BlockingClient {
-    shared: Arc<Shared>,
-    peer_key: PublicKey,
-    auth_payload: Vec<u8>,
-    io_thread: Mutex<Option<JoinHandle<()>>>,
+/// Dropping the connection initiates a graceful close and joins the I/O thread.
+pub struct BlockingConnection {
+    pub(super) shared: Arc<Shared>,
+    pub(super) peer_key: PublicKey,
+    pub(super) auth_payload: Vec<u8>,
+    pub(super) io_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
-impl std::fmt::Debug for BlockingClient {
+impl std::fmt::Debug for BlockingConnection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BlockingClient")
+        f.debug_struct("BlockingConnection")
             .field("id", &self.shared.id)
             .field("peer_key", &self.peer_key)
             .finish_non_exhaustive()
     }
 }
 
-impl BlockingClient {
+pub(super) fn build_shared(
+    id: ConnectionId,
+    role: Role,
+    done: Established,
+    limits: ConnectionLimits,
+) -> (Arc<Shared>, PublicKey, Vec<u8>) {
+    let clock = BlockingClock::start();
+    let session = Session::new(
+        done.tx,
+        done.rx,
+        limits.to_session_config(),
+        done.peer_limits,
+        clock.now(),
+    );
+    let shared = Shared::new(
+        id,
+        role,
+        session,
+        clock,
+        limits.max_message_size,
+        limits.incoming_capacity,
+    );
+    (shared, done.peer_key, done.payload)
+}
+
+impl BlockingConnection {
     /// Dial the server, run version exchange + Noise XX + auth + settings, and start the I/O thread.
     pub fn connect(
         config: BlockingConfig,
@@ -284,22 +314,8 @@ impl BlockingClient {
         mut auth: impl BlockingAuth,
     ) -> Result<Self, TransportError> {
         let (ws, done) = dial_and_setup(&config, keys, &mut auth)?;
-        let limits = config.limits();
-        let clock = BlockingClock::start();
-        let session = Session::new(
-            done.tx,
-            done.rx,
-            limits.to_session_config(),
-            done.peer_limits,
-            clock.now(),
-        );
-        let shared = Shared::new(
-            session,
-            clock,
-            limits.max_message_size,
-            limits.incoming_capacity,
-        );
-        let id = shared.id;
+        let id = ConnectionId::next();
+        let (shared, peer_key, auth_payload) = build_shared(id, Role::Dialer, done, config.limits);
         let io_shared = Arc::clone(&shared);
         let handle = thread::Builder::new()
             .name(format!("pv-link-{id}"))
@@ -307,8 +323,8 @@ impl BlockingClient {
             .map_err(|e| TransportError::ConnectionFailed(format!("spawn io thread: {e}")))?;
         Ok(Self {
             shared,
-            peer_key: done.peer_key,
-            auth_payload: done.payload,
+            peer_key,
+            auth_payload,
             io_thread: Mutex::new(Some(handle)),
         })
     }
@@ -318,7 +334,7 @@ impl BlockingClient {
         self.shared.id
     }
 
-    /// Static Noise public key of the connected server.
+    /// Static Noise public key of the peer.
     pub fn peer_key(&self) -> PublicKey {
         self.peer_key
     }
@@ -330,7 +346,7 @@ impl BlockingClient {
 
     /// Send a request and block until the response arrives or `timeout` elapses.
     ///
-    /// On timeout, sends `Cancel` to the server.
+    /// On timeout, sends `Cancel` to the peer.
     pub fn request(
         &self,
         payload: Vec<u8>,
@@ -369,9 +385,9 @@ impl BlockingClient {
             .send(ChunkKind::Event, priority, 0, payload, None)
     }
 
-    /// Subscribe to incoming server requests, upload bodies, cancellations and events.
+    /// Subscribe to the peer's requests, upload bodies, cancellations and events.
     ///
-    /// Any server request arriving while no receiver is registered (or when its channel is full
+    /// Any peer request arriving while no receiver is registered (or when its channel is full
     /// or dropped) is refused with `ErrorCode::Unavailable`.
     pub fn incoming(&self) -> mpsc::Receiver<(Incoming, BlockingResponder)> {
         let (tx, rx) = mpsc::sync_channel(self.shared.incoming_capacity);
@@ -407,6 +423,7 @@ impl BlockingClient {
         }
         self.shared.space.notify_all();
         if let Some(handle) = self.io_thread.lock().take()
+            && handle.thread().id() != thread::current().id()
             && handle.join().is_err()
         {
             tracing::warn!(connection = %self.shared.id, "blocking io thread panicked");
@@ -414,7 +431,7 @@ impl BlockingClient {
     }
 }
 
-impl Drop for BlockingClient {
+impl Drop for BlockingConnection {
     fn drop(&mut self) {
         self.close();
     }
@@ -446,6 +463,8 @@ mod tests {
             clock.now(),
         );
         Shared::new(
+            ConnectionId::next(),
+            Role::Dialer,
             session,
             clock,
             limits.max_message_size,

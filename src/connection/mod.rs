@@ -36,7 +36,10 @@ pub(crate) fn unclaimed<E>(handed: Result<(), E>, what: &'static str) {
 }
 
 use crate::error::TransportError;
-use crate::frame::{Limits, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE};
+use crate::frame::{
+    DEFAULT_CHUNK_SIZE, DEFAULT_FLOW_WINDOW, DEFAULT_MAX_MESSAGE_SIZE,
+    DEFAULT_MAX_PARTIAL_MESSAGES, Limits, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE,
+};
 use pv_link_core::session::SessionConfig;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -63,22 +66,45 @@ impl fmt::Display for ConnectionId {
     }
 }
 
-/// Limits and timers of an established connection (derived from client / server config).
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct ConnectionLimits {
+/// Framing, queue, flow-control and heartbeat limits of a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectionLimits {
+    /// Payload bytes per chunk.
     pub chunk_size: usize,
+    /// Maximum size of one logical message.
     pub max_message_size: usize,
+    /// Maximum number of simultaneously incomplete incoming messages.
     pub max_partial_messages: usize,
+    /// Outgoing queue capacity per priority level, in chunks.
     pub queue_capacity: usize,
+    /// Capacity of the incoming channel for peer requests and events.
     pub incoming_capacity: usize,
+    /// Unacknowledged `Stream` / `Bulk` payload bytes allowed in flight; 0 disables flow control.
     pub flow_window: usize,
+    /// Ping after this long without incoming frames.
     pub heartbeat_interval: Duration,
+    /// Connection is dead if nothing arrives this long after a ping.
     pub heartbeat_timeout: Duration,
+}
+
+impl Default for ConnectionLimits {
+    fn default() -> Self {
+        Self {
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
+            max_partial_messages: DEFAULT_MAX_PARTIAL_MESSAGES,
+            queue_capacity: 64,
+            incoming_capacity: 64,
+            flow_window: DEFAULT_FLOW_WINDOW,
+            heartbeat_interval: Duration::from_secs(15),
+            heartbeat_timeout: Duration::from_secs(10),
+        }
+    }
 }
 
 impl ConnectionLimits {
     /// Chunks must fit one Noise message and messages must be allowed at all.
-    pub(crate) fn validate(&self) -> Result<(), TransportError> {
+    pub fn validate(&self) -> Result<(), TransportError> {
         let min_chunk = MIN_CHUNK_SIZE as usize;
         if self.chunk_size < min_chunk || self.chunk_size > MAX_CHUNK_SIZE {
             return Err(TransportError::InvalidConfig(format!(

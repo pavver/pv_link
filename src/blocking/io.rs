@@ -1,33 +1,31 @@
-//! Dedicated socket I/O thread and inbound event dispatch for [`BlockingClient`](super::BlockingClient).
+//! Dedicated I/O thread and inbound event dispatch for [`BlockingConnection`](super::BlockingConnection).
 
 use super::conn::{BlockingResponder, Shared};
-use super::ws::{WsRead, WsStream};
+use super::link::FrameLink;
 use crate::connection::routing::{
     Incoming, MessageRoute, TooLargeRoute, refusal, route_message, route_too_large,
 };
 use crate::connection::unclaimed;
 use crate::error::TransportError;
 use crate::frame::{ChunkKind, ErrorCode, Message};
-use pv_link_core::ids::Role;
 use pv_link_core::link::LinkMessage;
 use pv_link_core::mux::Push;
 use pv_link_core::session::{Event, Transmit};
 use std::collections::VecDeque;
-use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Upper bound on each `TcpStream::read` wait so outgoing sends and `close()` wake promptly
+/// Upper bound on each link `recv` wait so outgoing sends and `close()` wake promptly
 /// without needing `mio` or a separate wake pipe.
 const IO_POLL_TICK: Duration = Duration::from_millis(10);
 
 /// Bound on queued local error refusals waiting for send-queue room.
 const MAX_DEFERRED_REFUSALS: usize = 64;
 
-pub(super) fn io_loop(shared: Arc<Shared>, mut ws: WsStream<TcpStream>) {
+pub(super) fn io_loop<L: FrameLink>(shared: Arc<Shared>, mut link: L) {
     let mut deferred: VecDeque<Message> = VecDeque::new();
     loop {
-        if !flush_transmits(&shared, &mut ws, &mut deferred) {
+        if !flush_transmits(&shared, &mut link, &mut deferred) {
             break;
         }
         let Some(next) = shared.session.lock().next_timeout() else {
@@ -38,36 +36,32 @@ pub(super) fn io_loop(shared: Arc<Shared>, mut ws: WsStream<TcpStream>) {
             fire_timeout(&shared);
             continue;
         }
-        if let Err(e) = ws.set_read_timeout(Some(wait.min(IO_POLL_TICK))) {
-            tracing::debug!(connection = %shared.id, error = %e, "set_read_timeout failed");
-            break;
-        }
-        if !poll_inbound(&shared, &mut ws, &mut deferred) {
+        if !poll_inbound(&shared, &mut link, wait.min(IO_POLL_TICK), &mut deferred) {
             break;
         }
     }
-    ws.shutdown();
+    link.close();
     shared.finish();
 }
 
-fn poll_inbound(
+fn poll_inbound<L: FrameLink>(
     shared: &Arc<Shared>,
-    ws: &mut WsStream<TcpStream>,
+    link: &mut L,
+    timeout: Duration,
     deferred: &mut VecDeque<Message>,
 ) -> bool {
-    match ws.read_step() {
-        Ok(WsRead::Message(msg)) => {
+    match link.recv(timeout) {
+        Ok(Some(msg)) => {
             let events = ingest_message(shared, msg);
             dispatch_events(shared, events, deferred);
             true
         }
-        Ok(WsRead::Timeout) => {
+        Ok(None) => {
             fire_timeout(shared);
             true
         }
-        Ok(WsRead::Closed) => false,
         Err(e) => {
-            tracing::debug!(connection = %shared.id, error = %e, "blocking ws read failed");
+            tracing::debug!(connection = %shared.id, error = %e, "blocking link recv ended");
             false
         }
     }
@@ -83,9 +77,9 @@ fn ingest_message(shared: &Shared, msg: LinkMessage) -> Vec<Event> {
 
 /// Flush deferred local error frames and all ready `Session::poll_transmit` chunks.
 /// Returns `false` when the loop should exit.
-fn flush_transmits(
+fn flush_transmits<L: FrameLink>(
     shared: &Shared,
-    ws: &mut WsStream<TcpStream>,
+    link: &mut L,
     deferred: &mut VecDeque<Message>,
 ) -> bool {
     loop {
@@ -97,7 +91,7 @@ fn flush_transmits(
         };
         match tx {
             Ok(Some(item)) => {
-                if !send_transmit(shared, ws, item) {
+                if !send_transmit(shared, link, item) {
                     return false;
                 }
             }
@@ -110,24 +104,21 @@ fn flush_transmits(
     }
 }
 
-fn send_transmit(shared: &Shared, ws: &mut WsStream<TcpStream>, item: Transmit) -> bool {
+fn send_transmit<L: FrameLink>(shared: &Shared, link: &mut L, item: Transmit) -> bool {
     match item {
         Transmit::Chunk { bytes, freed } => {
             if freed {
                 shared.space.notify_all();
             }
-            if let Err(e) = ws.send_message(&LinkMessage::Binary(bytes)) {
-                tracing::debug!(connection = %shared.id, error = %e, "ws write failed");
+            if let Err(e) = link.send(LinkMessage::Binary(bytes)) {
+                tracing::debug!(connection = %shared.id, error = %e, "blocking link write failed");
                 return false;
             }
             true
         }
         Transmit::Last(bytes) => {
-            if let Err(e) = ws.send_message(&LinkMessage::Binary(bytes)) {
+            if let Err(e) = link.send(LinkMessage::Binary(bytes)) {
                 tracing::debug!(connection = %shared.id, error = %e, "failed to send close");
-            }
-            if let Err(e) = ws.send_close() {
-                tracing::debug!(connection = %shared.id, error = %e, "failed to send ws close");
             }
             false
         }
@@ -189,7 +180,7 @@ fn dispatch_message(
         id,
         payload,
     } = msg;
-    match route_message(kind, id, Role::Dialer) {
+    match route_message(kind, id, shared.role) {
         MessageRoute::Event => {
             deliver_non_request(
                 shared,
@@ -259,7 +250,7 @@ fn deliver_answer(shared: &Shared, kind: ChunkKind, id: u32, payload: Vec<u8>) {
 }
 
 fn dispatch_too_large(shared: &Shared, kind: ChunkKind, id: u32, deferred: &mut VecDeque<Message>) {
-    match route_too_large(kind, id, Role::Dialer) {
+    match route_too_large(kind, id, shared.role) {
         TooLargeRoute::FailAndCancel => {
             if let Some(tx) = shared.take_pending(id) {
                 shared.send_control(ChunkKind::Cancel, id, &[]);
@@ -327,8 +318,9 @@ fn queue_refusal(shared: &Shared, id: u32, code: ErrorCode, deferred: &mut VecDe
 mod tests {
     use super::*;
     use crate::blocking::conn::BlockingClock;
-    use crate::connection::{ConnectionLimits, test_cipher_pair};
+    use crate::connection::{ConnectionId, ConnectionLimits, test_cipher_pair};
     use crate::frame::Priority;
+    use pv_link_core::ids::Role;
     use pv_link_core::session::Session;
     use std::sync::mpsc;
 
@@ -367,6 +359,8 @@ mod tests {
             clock.now(),
         );
         let shared = Shared::new(
+            ConnectionId::next(),
+            Role::Dialer,
             local,
             clock,
             local_limits.max_message_size,

@@ -8,14 +8,14 @@ pub use config::ServerConfig;
 pub use handle::{ConnectionHandle, IncomingReceiver};
 
 use crate::auth::ServerAuth;
-use crate::connection::setup::{abandon, receive};
+use crate::connection::setup::{abandon, finish_server_step, receive};
 use crate::connection::{ConnectionId, Core, Peer};
 use crate::crypto::PublicKey;
 use crate::error::TransportError;
 use crate::link::{Link, TungsteniteLink};
 use futures_util::{Sink, SinkExt, Stream};
 use pv_link_core::ids::Role;
-use pv_link_core::setup::{Established, ServerNext, ServerSetup, SetupError};
+use pv_link_core::setup::{Established, ServerNext, ServerSetup};
 use std::fmt::Display;
 use std::sync::Arc;
 use tokio_tungstenite::tungstenite::protocol::Message;
@@ -130,11 +130,6 @@ async fn handshake<L: Link>(
             }
             Err(error) => Err(error),
         };
-        if let Err(error) = step {
-            if let (SetupError::Rejected { .. }, Some(peer)) = (&error, peer) {
-                tracing::debug!(peer = %peer, "authentication rejected");
-            }
-            return Err(error.into());
-        }
+        finish_server_step(step, peer)?;
     }
 }

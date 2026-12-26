@@ -19,7 +19,7 @@
 //! | `ws`             | ✓       | WebSocket client (native and wasm32); implies `crypto` |
 //! | `crypto`         | ✓       | Noise XX, keys, fingerprints, key stores            |
 //! | `server`         |         | Server side `accept` (native only)                  |
-//! | `blocking`       |         | Blocking `std::net` client (native only, std threads) |
+//! | `blocking`       |         | Blocking client (`std::net`) and pushed-frame server (native only) |
 //! | `insecure-plain` |         | Unencrypted channel for tests only                  |
 //!
 //! ## Client
@@ -83,10 +83,13 @@ pub use client::{
 #[cfg(feature = "ws")]
 pub use connection::ResponseStream;
 #[cfg(any(feature = "ws", all(feature = "blocking", not(target_arch = "wasm32"))))]
-pub use connection::{CloseInfo, ConnectionId, Incoming};
+pub use connection::{CloseInfo, ConnectionId, ConnectionLimits, Incoming};
 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub use server::{ConnectionHandle, IncomingReceiver, ServerConfig, ServerConnection, accept};
 
 #[cfg(all(feature = "blocking", not(target_arch = "wasm32")))]
-pub use blocking::{BlockingAuth, BlockingClient, BlockingConfig, BlockingResponder};
+pub use blocking::{
+    AuthStep, BlockingAcceptAuth, BlockingAuth, BlockingConfig, BlockingConnection,
+    BlockingResponder, BlockingServerConfig, FrameFeeder, FrameSink,
+};

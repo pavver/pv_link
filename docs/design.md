@@ -141,16 +141,23 @@ impl Session {
   (`crypto` + `getrandom`, без середовища виконання tokio, без tungstenite й futures): окремий потік із `std::net::TcpStream` →
   мінімальний WebSocket-клієнт (`src/blocking/ws.rs`, `ws://`, без `Sec-WebSocket-Accept`/SHA-1, бо
   автентифікує Noise) → `ClientSetup` (`src/blocking/setup.rs`) → `Session` (`src/blocking/conn.rs`,
-  `BlockingClient` + `BlockingResponder`). Читання з таймаутом до `next_timeout()` (обмеженим коротким
+  `BlockingConnection::connect` + `BlockingResponder`). Читання з таймаутом до `next_timeout()` (обмеженим коротким
   тіком для пробудження записів), запис усіх готових `poll_transmit`, зворотний тиск на `Condvar`,
   спільний маршрутизатор за парністю `id` (`connection/routing.rs`). Перепідключення лишається на
   прошивці.
   Збірка `blocking` не тягне tokio; перевірка під S3:
   `cargo +esp check --target xtensa-esp32s3-espidf -Zbuild-std=std,panic_abort --no-default-features --features blocking`.
-- **Сервер у локальній мережі.** До 4 з'єднань. Кандидат — WebSocket у вбудованому `httpd`
-  ESP-IDF (`EspHttpServer::ws_handler`, `CONFIG_HTTPD_WS_SUPPORT`): той самий порт 80 віддає
-  статичні файли інтерфейсу. Запасний варіант — свій сервер на `std::net`. Вибір — після
-  вимірювання.
+- **Сервер у локальній мережі (зроблено, крок 7c, перевірено на хості проти tokio `TransportClient`).**
+  Той самий `BlockingConnection` і потік вводу-виводу (`src/blocking/io.rs`) працюють поверх
+  внутрішнього трейти `FrameLink` (`src/blocking/link.rs`). Для вбудованого `httpd` ESP-IDF
+  (`EspHttpServer::ws_handler`, до 4 клієнтів на тому самому порту 80, що й веб-інтерфейс) додано
+  адаптер зовнішніх кадрів (`src/blocking/pushed.rs`): прошивка реалізує `FrameSink` (надсилання
+  бінарних і текстових кадрів та закриття сесії) і викликає `BlockingConnection::accept(sink, config, auth)`.
+  `accept` не блокує обробник `httpd` — одразу повертає `FrameFeeder` з обмеженою чергою (переповнення
+  дає `BufferFull` без очікування, закриття — `disconnected()`) і канал готовності з встановленим
+  `BlockingConnection` у ролі `Role::Acceptor` (парні номери запитів). Рукостискання `ServerSetup`
+  з синхронним хуком `BlockingAcceptAuth` (`src/blocking/accept.rs`) і подальша сесія крутяться в
+  одному потоці на з'єднання. Клей до `EspHttpServer` живе в прошивці, не в `pv_link`.
 - **Канал до сервера.** `ws://` через Cloudflare (перевірено: `101`). Noise шифрує, тож TLS на
   пристрої не потрібен. Запасний `wss://`, якщо мережа ріже `ws://`.
 - **Ключ пристрою.** Статичний ключ Noise = `HMAC(ключ eFuse, "pv-iot/noise/v1")` → X25519.

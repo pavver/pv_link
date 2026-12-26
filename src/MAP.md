@@ -11,4 +11,4 @@ The crate root: public API, errors, auth hooks and the runtime shim for native a
 - `connection/` - setup, the running tasks and the shared peer layer: requests, streams and routing both ways
 - `client/` - client: server profile, endpoint choice, switching, requests and events
 - `server/` - server: accept a WebSocket, connection handle and incoming messages
-- `blocking/` - blocking `std::net` client adapter for targets without tokio (ESP-IDF base)
+- `blocking/` - blocking `std::net` client and pushed-frame server adapter for targets without tokio (ESP-IDF)

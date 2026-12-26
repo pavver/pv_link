@@ -1,20 +1,17 @@
 //! Configuration, synchronous authentication hook, and blocking client setup loop.
 
+use super::link::{FrameLink, drive_until};
 use super::url::parse_ws_url;
-use super::ws::{WsRead, WsStream};
+use super::ws::WsStream;
 use crate::connection::ConnectionLimits;
 use crate::connection::setup::validate_protocol;
 use crate::crypto::{Keypair, PublicKey};
 use crate::error::TransportError;
-use crate::frame::{
-    DEFAULT_CHUNK_SIZE, DEFAULT_FLOW_WINDOW, DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MAX_PARTIAL_MESSAGES,
-};
 use pv_link_core::setup::{ClientNext, ClientSetup, Established, SetupError};
-use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
-/// Configuration for [`BlockingClient`](super::BlockingClient).
+/// Configuration for [`BlockingConnection::connect`](super::BlockingConnection::connect).
 #[derive(Debug, Clone)]
 pub struct BlockingConfig {
     /// Plain `ws://host[:port][/path]` endpoint URL.
@@ -25,22 +22,8 @@ pub struct BlockingConfig {
     pub protocol_version: String,
     /// Expected server static key; `None` accepts any key (TOFU).
     pub pinned_server_key: Option<PublicKey>,
-    /// Payload bytes per chunk.
-    pub chunk_size: usize,
-    /// Maximum size of one logical message.
-    pub max_message_size: usize,
-    /// Maximum number of simultaneously incomplete incoming messages.
-    pub max_partial_messages: usize,
-    /// Outgoing queue capacity per priority level, in chunks.
-    pub queue_capacity: usize,
-    /// Capacity of the incoming channel for peer requests and events.
-    pub incoming_capacity: usize,
-    /// Unacknowledged `Stream` / `Bulk` payload bytes allowed in flight; 0 disables flow control.
-    pub flow_window: usize,
-    /// Ping after this long without incoming frames.
-    pub heartbeat_interval: Duration,
-    /// Connection is dead if nothing arrives this long after a ping.
-    pub heartbeat_timeout: Duration,
+    /// Framing, queue, flow-control and heartbeat limits.
+    pub limits: ConnectionLimits,
     /// TCP connect and WebSocket upgrade timeout.
     pub connect_timeout: Duration,
     /// Version exchange + Noise XX + authentication + settings timeout.
@@ -59,14 +42,7 @@ impl BlockingConfig {
             protocol_name: protocol_name.into(),
             protocol_version: protocol_version.into(),
             pinned_server_key: None,
-            chunk_size: DEFAULT_CHUNK_SIZE,
-            max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
-            max_partial_messages: DEFAULT_MAX_PARTIAL_MESSAGES,
-            queue_capacity: 64,
-            incoming_capacity: 64,
-            flow_window: DEFAULT_FLOW_WINDOW,
-            heartbeat_interval: Duration::from_secs(15),
-            heartbeat_timeout: Duration::from_secs(10),
+            limits: ConnectionLimits::default(),
             connect_timeout: Duration::from_secs(10),
             handshake_timeout: Duration::from_secs(10),
         };
@@ -78,24 +54,11 @@ impl BlockingConfig {
     pub fn validate(&self) -> Result<(), TransportError> {
         parse_ws_url(&self.url)?;
         validate_protocol(&self.protocol_name, &self.protocol_version)?;
-        self.limits().validate()
-    }
-
-    pub(crate) fn limits(&self) -> ConnectionLimits {
-        ConnectionLimits {
-            chunk_size: self.chunk_size,
-            max_message_size: self.max_message_size,
-            max_partial_messages: self.max_partial_messages,
-            queue_capacity: self.queue_capacity,
-            incoming_capacity: self.incoming_capacity,
-            flow_window: self.flow_window,
-            heartbeat_interval: self.heartbeat_interval,
-            heartbeat_timeout: self.heartbeat_timeout,
-        }
+        self.limits.validate()
     }
 }
 
-/// Synchronous authentication hook for [`BlockingClient`](super::BlockingClient).
+/// Synchronous authentication hook for [`BlockingConnection::connect`](super::BlockingConnection::connect).
 pub trait BlockingAuth {
     /// First message after the Noise handshake (e.g. device identity or MAC).
     fn hello(&mut self) -> Vec<u8> {
@@ -147,18 +110,15 @@ pub(crate) fn dial_and_setup(
     match run_setup(&mut ws, device, config, auth, deadline) {
         Ok(established) => Ok((ws, established)),
         Err(err) => {
-            if let Err(e) = ws.send_close() {
-                tracing::debug!(error = %e, "failed to send ws close after setup error");
-            }
-            ws.shutdown();
+            ws.close();
             Err(err)
         }
     }
 }
 
-/// Drive `ClientSetup` over a blocking `WsStream` until `Established` or `deadline`.
-pub(crate) fn run_setup<S: Read + Write>(
-    ws: &mut WsStream<S>,
+/// Drive `ClientSetup` over any blocking [`FrameLink`] until `Established` or `deadline`.
+pub(crate) fn run_setup<L: FrameLink>(
+    link: &mut L,
     device: &Keypair,
     config: &BlockingConfig,
     auth: &mut dyn BlockingAuth,
@@ -169,31 +129,27 @@ pub(crate) fn run_setup<S: Read + Write>(
         &config.protocol_version,
         device,
         config.pinned_server_key,
-        config.limits().to_limits(),
+        config.limits.to_limits(),
     );
-    loop {
-        if Instant::now() >= deadline {
-            return Err(TransportError::HandshakeFailed(
-                "handshake timed out".into(),
-            ));
-        }
-        if let Some(done) = drive_setup_step(ws, &mut setup, auth)? {
-            return Ok(done);
-        }
-    }
+    drive_until(deadline, |remaining| {
+        drive_setup_step(link, &mut setup, auth, remaining)
+    })
 }
 
-fn drive_setup_step<S: Read + Write>(
-    ws: &mut WsStream<S>,
+fn drive_setup_step<L: FrameLink>(
+    link: &mut L,
     setup: &mut ClientSetup,
     auth: &mut dyn BlockingAuth,
+    remaining: Duration,
 ) -> Result<Option<Established>, TransportError> {
     let step = match setup.next_step() {
         Ok(ClientNext::Send(msg)) => {
-            ws.send_message(&msg)?;
+            link.send(msg)?;
             return Ok(None);
         }
-        Ok(ClientNext::Receive) => return receive_setup_step(ws, setup, auth).map(|()| None),
+        Ok(ClientNext::Receive) => {
+            return receive_setup_step(link, setup, auth, remaining).map(|()| None);
+        }
         Ok(ClientNext::Hello) => setup.hello(&auth.hello()),
         Ok(ClientNext::Credentials) => setup.credentials(auth.credentials().as_deref()),
         Ok(ClientNext::Done(done)) => {
@@ -205,15 +161,15 @@ fn drive_setup_step<S: Read + Write>(
     finish_setup_step(step, auth).map(|()| None)
 }
 
-fn receive_setup_step<S: Read + Write>(
-    ws: &mut WsStream<S>,
+fn receive_setup_step<L: FrameLink>(
+    link: &mut L,
     setup: &mut ClientSetup,
     auth: &mut dyn BlockingAuth,
+    remaining: Duration,
 ) -> Result<(), TransportError> {
-    match ws.read_step()? {
-        WsRead::Message(msg) => finish_setup_step(setup.on_message(msg), auth),
-        WsRead::Timeout => Ok(()),
-        WsRead::Closed => Err(TransportError::ConnectionLost),
+    match link.recv(remaining)? {
+        Some(msg) => finish_setup_step(setup.on_message(msg), auth),
+        None => Ok(()),
     }
 }
 
