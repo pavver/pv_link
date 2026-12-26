@@ -170,6 +170,7 @@ async fn forward_incoming(
         match item {
             Incoming::Event { payload, .. } => {
                 tokio::select! {
+                    biased;
                     () = events.publish(payload) => {}
                     () = peer.closed() => return,
                 }
@@ -185,6 +186,7 @@ async fn forward_incoming(
                 let tx = requests.lock().clone();
                 if let Some(tx) = tx {
                     tokio::select! {
+                        biased;
                         sent = tx.send((other, responder.clone())) => {
                             unclaimed(sent, "incoming request");
                         }
@@ -193,5 +195,35 @@ async fn forward_incoming(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection::test_pair;
+
+    #[tokio::test]
+    async fn an_event_that_arrived_before_the_close_still_reaches_subscribers()
+    -> Result<(), TransportError> {
+        // The race is a coin toss per run, so one run proves little: try many fresh pairs.
+        for _ in 0..32 {
+            let (core, _remote) = test_pair(64, 8)?;
+            let (_inbound, inbound_rx) = mpsc::channel(1);
+            let (peer, _) = Peer::start(Arc::clone(&core), inbound_rx, Role::Dialer);
+            let events = Arc::new(EventHub::new(4));
+            let mut subscriber = events.subscribe();
+            let (incoming, incoming_rx) = mpsc::channel(4);
+            let event = Incoming::Event {
+                priority: Priority::Normal,
+                payload: b"last words".to_vec(),
+            };
+            incoming.send(event).await.expect("the receiver is held");
+            drop(incoming);
+            core.abort(CloseReason::Normal);
+            forward_incoming(peer, incoming_rx, events, RequestSlot::default()).await;
+            assert_eq!(subscriber.recv().await, Some(b"last words".to_vec()));
+        }
+        Ok(())
     }
 }

@@ -12,6 +12,8 @@ pub(crate) mod setup;
 mod stream;
 pub(crate) mod table;
 
+#[cfg(all(test, feature = "ws"))]
+pub(crate) use self::core::tests::test_pair;
 #[cfg(feature = "ws")]
 pub(crate) use self::core::{Core, Inbound};
 #[cfg(feature = "ws")]
@@ -131,4 +133,14 @@ pub(crate) fn test_cipher_pair() -> ((TxCipher, RxCipher), (TxCipher, RxCipher))
         (TxCipher::Noise(tx), RxCipher::Noise(rx)),
         (TxCipher::Noise(peer_tx), RxCipher::Noise(peer_rx)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ConnectionId;
+
+    #[test]
+    fn each_connection_gets_its_own_id() {
+        assert_ne!(ConnectionId::next(), ConnectionId::next());
+    }
 }

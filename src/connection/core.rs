@@ -356,8 +356,11 @@ fn to_inbound(core: &Core, event: Event) -> Option<Inbound> {
     }
 }
 
+/// Hand `item` on, waiting for room; delivery is tried first, so what was read before a close
+/// is not lost to it.
 async fn send_inbound(core: &Core, inbound: &mpsc::Sender<Inbound>, item: Inbound) -> bool {
     tokio::select! {
+        biased;
         res = inbound.send(item) => res.is_ok(),
         _ = core.closed.cancelled() => false,
     }
@@ -447,6 +450,28 @@ pub(crate) mod tests {
             events.extend(std::iter::from_fn(|| peer.poll_event()));
         }
         events
+    }
+
+    #[tokio::test]
+    async fn a_message_read_before_the_close_is_still_handed_on() -> Result<(), TransportError> {
+        // The race is a coin toss per run, so one run proves little: try many fresh pairs.
+        for _ in 0..32 {
+            let (core, _peer) = test_pair(64, 4)?;
+            let (inbound, mut rx) = mpsc::channel(4);
+            core.abort(CloseReason::Normal);
+            let message = Message {
+                kind: ChunkKind::Event,
+                priority: Priority::Normal,
+                id: 0,
+                payload: b"last words".to_vec(),
+            };
+            assert!(deliver_events(&core, &inbound, vec![Event::Message(message)]).await);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(Inbound::Message(m)) if m.payload == b"last words"
+            ));
+        }
+        Ok(())
     }
 
     #[tokio::test]

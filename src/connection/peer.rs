@@ -387,3 +387,74 @@ impl Drop for CancelGuard {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection::core::tests::test_pair;
+    use crate::runtime::timeout;
+
+    fn started() -> Result<(Arc<Peer>, Arc<Core>, pv_link_core::session::Session), TransportError> {
+        let (core, remote) = test_pair(64, 8)?;
+        let (_inbound, rx) = mpsc::channel(4);
+        let (peer, _incoming) = Peer::start(Arc::clone(&core), rx, Role::Dialer);
+        Ok((peer, core, remote))
+    }
+
+    #[tokio::test]
+    async fn a_closed_peer_is_no_longer_open() -> Result<(), TransportError> {
+        let (peer, _core, _remote) = started()?;
+        assert!(peer.is_open());
+        peer.close(CloseReason::Normal);
+        assert!(!peer.is_open());
+        Ok(())
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn an_event_sent_without_waiting_reaches_the_peer() -> Result<(), TransportError> {
+        use crate::connection::core::tests::delivered;
+        use pv_link_core::session::Event;
+
+        let (peer, core, mut remote) = started()?;
+        peer.try_send_event(b"hello".to_vec(), Priority::Normal)?;
+        let payloads: Vec<_> = delivered(&core, &mut remote)
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Message(m) if m.kind == ChunkKind::Event => Some(m.payload),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(payloads, vec![b"hello".to_vec()]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn draining_an_idle_peer_closes_it_at_once() -> Result<(), TransportError> {
+        let (peer, _core, _remote) = started()?;
+        timeout(
+            Duration::from_secs(5),
+            Arc::clone(&peer).drain(Duration::from_secs(60)),
+        )
+        .await
+        .expect("nothing is in flight, so the drain does not wait");
+        assert!(!peer.is_open());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn draining_closes_the_peer_when_requests_outlive_the_timeout()
+    -> Result<(), TransportError> {
+        let (peer, _core, _remote) = started()?;
+        let asker = Arc::clone(&peer);
+        let unanswered =
+            tokio::spawn(async move { asker.request(b"q".to_vec(), Priority::Normal).await });
+        while !peer.has_pending() {
+            tokio::task::yield_now().await;
+        }
+        Arc::clone(&peer).drain(Duration::from_millis(50)).await;
+        assert!(!peer.is_open());
+        unanswered.abort();
+        Ok(())
+    }
+}

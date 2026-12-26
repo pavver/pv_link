@@ -135,8 +135,10 @@ pub(crate) fn refuse(peer: &Arc<Peer>, id: u32, code: ErrorCode) {
 }
 
 /// Hand `item` to the application, waiting for room; gives up once the connection is closed.
+/// Delivery is tried first, so what arrived before the close is not lost to it.
 async fn forward(peer: &Peer, incoming: &mpsc::Sender<Incoming>, item: Incoming) {
     tokio::select! {
+        biased;
         sent = incoming.send(item) => unclaimed(sent, "incoming"),
         _ = peer.closed() => {}
     }
@@ -292,6 +294,34 @@ mod tests {
             .expect("request task");
         assert_eq!(result, Err(TransportError::ConnectionLost));
         filler.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_event_that_arrived_before_the_close_still_reaches_the_application()
+    -> Result<(), TransportError> {
+        // The race is a coin toss per run, so one run proves little: try many fresh pairs.
+        for _ in 0..32 {
+            let (core, _remote) = test_pair(64, 8)?;
+            let (inbound, rx) = mpsc::channel(4);
+            let (_peer, mut incoming) = Peer::start(Arc::clone(&core), rx, Role::Acceptor);
+            let event = Message {
+                kind: ChunkKind::Event,
+                priority: Priority::Normal,
+                id: 0,
+                payload: b"last words".to_vec(),
+            };
+            inbound
+                .send(Inbound::Message(event))
+                .await
+                .expect("dispatcher runs");
+            core.abort(crate::frame::CloseReason::Normal);
+            drop(inbound);
+            assert!(matches!(
+                incoming.recv().await,
+                Some(Incoming::Event { payload, .. }) if payload == b"last words"
+            ));
+        }
         Ok(())
     }
 
