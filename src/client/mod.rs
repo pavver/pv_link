@@ -11,8 +11,10 @@ mod profile;
 mod state;
 mod supervisor;
 
+pub use crate::connection::{Incoming, ResponseStream};
 pub use backoff::{BackoffStrategy, ConstantBackoff, ExponentialBackoff, LinearBackoff};
 pub use config::ClientConfig;
+pub use conn::{IncomingRequestReceiver, Responder};
 pub use events::{ConnectionEventReceiver, EventReceiver};
 pub use profile::{
     Endpoint, EndpointId, EndpointKind, EndpointKindTag, NetworkHint, ServerProfile,
@@ -23,9 +25,10 @@ use crate::auth::ClientAuth;
 use crate::crypto::KeyStore;
 use crate::error::TransportError;
 use crate::frame::Priority;
-use crate::runtime::{Duration, Instant, MaybeArc, sleep, spawn_detached, timeout};
-use conn::{CancelGuard, ClientConn, StreamEnd};
+use crate::runtime::{Duration, Instant, MaybeArc, MaybeSend, sleep, spawn_detached, timeout};
+use conn::{ClientConn, RequestSlot};
 use events::{ConnectionHub, EventHub};
+use futures_util::Stream;
 use parking_lot::Mutex;
 use policy::wait_for;
 use std::future::pending;
@@ -33,14 +36,6 @@ use std::sync::Arc;
 use supervisor::{Command, Supervisor};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
-
-/// A value handed to a caller that stopped waiting (its receiver is gone) has nowhere to go;
-/// that is no error of the transport, so it is only traced.
-pub(crate) fn unclaimed<E>(handed: Result<(), E>, what: &'static str) {
-    if handed.is_err() {
-        tracing::trace!(what, "receiver gone, value dropped");
-    }
-}
 
 /// State shared between the public handle, the supervisor and request futures.
 pub(crate) struct Shared {
@@ -51,6 +46,7 @@ pub(crate) struct Shared {
     pub(crate) active: watch::Sender<Option<Arc<ClientConn>>>,
     offline_since: Mutex<Option<Instant>>,
     pub(crate) events: Arc<EventHub>,
+    pub(crate) requests: RequestSlot,
     pub(crate) conn_events: ConnectionHub,
     pub(crate) shutdown: CancellationToken,
 }
@@ -137,6 +133,7 @@ impl TransportClient {
             active,
             offline_since: Mutex::new(None),
             events,
+            requests: Arc::new(Mutex::new(None)),
             conn_events: ConnectionHub::default(),
             shutdown: CancellationToken::new(),
         });
@@ -196,20 +193,47 @@ impl TransportClient {
             .unwrap_or(Err(TransportError::RequestTimeout))
     }
 
+    /// Send a request with a streamed upload body and wait for its single response.
+    ///
+    /// Stops pulling from `body` if the server answers early. Dropping the future or timing out
+    /// sends `Cancel`.
+    pub async fn request_with_body<S>(
+        &self,
+        payload: Vec<u8>,
+        priority: Priority,
+        body: S,
+    ) -> Result<Vec<u8>, TransportError>
+    where
+        S: Stream<Item = Vec<u8>> + Unpin + MaybeSend,
+    {
+        let shared = &self.shared;
+        let call = async move {
+            let conn = shared.active_conn().await?;
+            conn.request_with_body(payload, priority, body).await
+        };
+        timeout(shared.config.request_timeout, call)
+            .await
+            .unwrap_or(Err(TransportError::RequestTimeout))
+    }
+
     /// Start a streamed request; the request is sent on the first `next()`.
     /// Dropping the stream sends `Cancel`.
     pub fn request_stream(&self, payload: Vec<u8>, priority: Priority) -> ResponseStream {
-        ResponseStream {
-            shared: MaybeArc::clone(&self.shared),
-            start: Some((payload, priority)),
-            rx: None,
-            end: None,
-            guard: None,
-            done: false,
-        }
+        let shared = MaybeArc::clone(&self.shared);
+        ResponseStream::new(Box::pin(async move {
+            let open = async {
+                let conn = shared.active_conn().await?;
+                conn.peer
+                    .open_stream(payload, priority, shared.config.event_capacity)
+                    .await
+            };
+            timeout(shared.config.request_timeout, open)
+                .await
+                .map_err(|_elapsed| TransportError::RequestTimeout)?
+        }))
     }
 
-    /// Send a fire-and-forget client event (waits for a connection like `request`).
+    /// Send a fire-and-forget event (waits for a connection like `request`).
     pub async fn send_event(
         &self,
         payload: Vec<u8>,
@@ -228,6 +252,14 @@ impl TransportClient {
     /// Server events from every connection, in arrival order.
     pub fn incoming_events(&self) -> EventReceiver {
         self.shared.events.subscribe()
+    }
+
+    /// Incoming server requests (and their upload bodies / cancellations), each paired with a
+    /// [`Responder`] bound to the connection it arrived on.
+    pub fn incoming_requests(&self) -> IncomingRequestReceiver {
+        let (tx, rx) = mpsc::channel(self.shared.config.event_capacity.max(1));
+        *self.shared.requests.lock() = Some(tx);
+        IncomingRequestReceiver::new(rx)
     }
 
     pub fn state(&self) -> watch::Receiver<TransportState> {
@@ -251,64 +283,5 @@ impl TransportClient {
 impl Drop for TransportClient {
     fn drop(&mut self) {
         self.shutdown();
-    }
-}
-
-/// Items of a streamed response. Dropping it cancels the stream on the server.
-pub struct ResponseStream {
-    shared: MaybeArc<Shared>,
-    start: Option<(Vec<u8>, Priority)>,
-    rx: Option<mpsc::Receiver<Vec<u8>>>,
-    end: Option<StreamEnd>,
-    guard: Option<CancelGuard>,
-    done: bool,
-}
-
-impl ResponseStream {
-    /// Next item; `None` after a successful end, `Some(Err(_))` once on failure.
-    pub async fn next(&mut self) -> Option<Result<Vec<u8>, TransportError>> {
-        if self.done {
-            return None;
-        }
-        if let Some((payload, priority)) = self.start.take()
-            && let Err(e) = self.open(payload, priority).await
-        {
-            self.done = true;
-            return Some(Err(e));
-        }
-        if let Some(data) = self.rx.as_mut()?.recv().await {
-            return Some(Ok(data));
-        }
-        // All items are consumed; the outcome tells a complete stream from a broken one.
-        let outcome = match self.end.take() {
-            Some(end) => end.await.unwrap_or(Err(TransportError::ConnectionLost)),
-            None => Err(TransportError::ConnectionLost),
-        };
-        self.finish();
-        outcome.err().map(Err)
-    }
-
-    /// Send the request on the active connection, within the request timeout.
-    async fn open(&mut self, payload: Vec<u8>, priority: Priority) -> Result<(), TransportError> {
-        let shared = &self.shared;
-        let open = async move {
-            let conn = shared.active_conn().await?;
-            conn.open_stream(payload, priority, shared.config.event_capacity)
-                .await
-        };
-        let (rx, end, guard) = timeout(shared.config.request_timeout, open)
-            .await
-            .map_err(|_elapsed| TransportError::RequestTimeout)??;
-        self.rx = Some(rx);
-        self.end = Some(end);
-        self.guard = Some(guard);
-        Ok(())
-    }
-
-    fn finish(&mut self) {
-        self.done = true;
-        if let Some(mut guard) = self.guard.take() {
-            guard.disarm();
-        }
     }
 }

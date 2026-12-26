@@ -1,5 +1,5 @@
 use super::state::ConnectionEvent;
-use super::unclaimed;
+use crate::connection::unclaimed;
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 

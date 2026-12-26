@@ -111,6 +111,7 @@ impl Supervisor {
         }
         self.dial = None;
         self.drop_active(CloseReason::Normal);
+        self.shared.requests.lock().take();
         self.set_state(TransportState::Idle);
         tracing::debug!("transport supervisor stopped");
     }
@@ -331,6 +332,7 @@ impl Supervisor {
             dialed.inbound,
             endpoint.clone(),
             Arc::clone(&self.shared.events),
+            Arc::clone(&self.shared.requests),
         );
         if let Some(old) = self.active.replace(Arc::clone(&conn))
             && old.is_open()

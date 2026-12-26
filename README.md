@@ -29,7 +29,7 @@ WebSocket (tokio-tungstenite / gloo-net)
 - Delay-based flow window for `Stream` / `Bulk` (LEDBAT-like): bulk transfers yield to requests.
 - Bounded queues with backpressure instead of silent drops.
 - Separate reader and writer tasks; heartbeat with RTT.
-- Streamed responses and request cancellation.
+- Symmetric requests, events, streamed responses, streamed request bodies and cancellation in both directions.
 - A server profile with several endpoints, LAN first, seamless switching between them.
 
 | Feature | Default | Description |

@@ -73,13 +73,11 @@ pub use crypto::{KeyStore, Keypair, MemoryKeyStore, PublicKey, fingerprint};
 #[cfg(feature = "ws")]
 pub use client::{
     ClientConfig, ConnectionEvent, ConnectionEventReceiver, Endpoint, EndpointId, EndpointKind,
-    EndpointKindTag, EventReceiver, NetworkHint, ResponseStream, ServerProfile, TransportClient,
-    TransportState,
+    EndpointKindTag, EventReceiver, IncomingRequestReceiver, NetworkHint, Responder, ServerProfile,
+    TransportClient, TransportState,
 };
 #[cfg(feature = "ws")]
-pub use connection::{CloseInfo, ConnectionId};
+pub use connection::{CloseInfo, ConnectionId, Incoming, ResponseStream};
 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-pub use server::{
-    ConnectionHandle, Incoming, IncomingReceiver, ServerConfig, ServerConnection, accept,
-};
+pub use server::{ConnectionHandle, IncomingReceiver, ServerConfig, ServerConnection, accept};

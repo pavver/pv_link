@@ -300,7 +300,7 @@ async fn run_session(mut conn: ServerConnection, cancels_tx: mpsc::UnboundedSend
                     }
                 });
             }
-            Incoming::ClientEvent { .. } => {}
+            Incoming::Body { .. } | Incoming::BodyEnd { .. } | Incoming::Event { .. } => {}
             Incoming::Cancel { id } => {
                 let _ = cancels_tx.send(id);
             }
@@ -1333,5 +1333,514 @@ async fn a_profile_without_a_key_keeps_the_pinned_one()
         matches!(s, TransportState::ServerKeyMismatch { .. })
     })
     .await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Symmetric directions and bidirectional streams
+// ---------------------------------------------------------------------------
+
+struct RawServer {
+    addr: SocketAddr,
+    key: PublicKey,
+    connections: mpsc::Receiver<ServerConnection>,
+    shutdown: CancellationToken,
+}
+
+impl Drop for RawServer {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
+}
+
+async fn start_raw_server(
+    opts: ServerOpts,
+) -> Result<RawServer, Box<dyn std::error::Error + Send + Sync>> {
+    let keypair = Keypair::generate()?;
+    let key = keypair.public;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mut config = ServerConfig::new("TEST", opts.protocol_version, keypair)?;
+    if let Some(max) = opts.max_message_size {
+        config.max_message_size = max;
+    }
+    let config = Arc::new(config);
+    let auth = opts.auth;
+    let (tx, rx) = mpsc::channel(8);
+    let shutdown = CancellationToken::new();
+    let shutdown_task = shutdown.clone();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown_task.cancelled() => break,
+                res = listener.accept() => {
+                    let Ok((tcp, _)) = res else { break };
+                    let config = Arc::clone(&config);
+                    let auth = Arc::clone(&auth);
+                    let tx = tx.clone();
+                    tokio::spawn(async move {
+                        let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else { return };
+                        if let Ok(conn) = pv_link::accept(ws, config, auth).await {
+                            let _ = tx.send(conn).await;
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    Ok(RawServer {
+        addr,
+        key,
+        connections: rx,
+        shutdown,
+    })
+}
+
+async fn connect_raw(
+    opts: ServerOpts,
+    client_config: ClientConfig,
+) -> Result<(RawServer, ServerConnection, TransportClient), Box<dyn std::error::Error + Send + Sync>>
+{
+    let mut server = start_raw_server(opts).await?;
+    let client = client_with(client_config);
+    online(&client, make_profile("sym", server.addr, Some(server.key))).await?;
+    let conn = tokio::time::timeout(Duration::from_secs(5), server.connections.recv())
+        .await?
+        .ok_or("server did not accept connection")?;
+    Ok((server, conn, client))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_sends_request_to_client_and_gets_response()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (_server, conn, client) =
+        connect_raw(ServerOpts::default(), default_client_config()?).await?;
+    let mut client_incoming = client.incoming_requests();
+
+    let handler = tokio::spawn(async move {
+        let Some((Incoming::Request { id, payload, .. }, responder)) = client_incoming.recv().await
+        else {
+            return Err("expected server request".into());
+        };
+        assert_eq!(id % 2, 0, "server request id must be even");
+        let mut reply = b"ack:".to_vec();
+        reply.extend_from_slice(&payload);
+        responder.respond(id, reply).await?;
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    });
+
+    let resp = tokio::time::timeout(
+        Duration::from_secs(5),
+        conn.handle
+            .request(b"ping-device".to_vec(), Priority::Normal),
+    )
+    .await??;
+    assert_eq!(resp, b"ack:ping-device");
+    handler.await??;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_requests_stream_from_client() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+{
+    let (_server, conn, client) =
+        connect_raw(ServerOpts::default(), default_client_config()?).await?;
+    let mut client_incoming = client.incoming_requests();
+
+    let handler = tokio::spawn(async move {
+        let Some((Incoming::Request { id, payload, .. }, responder)) = client_incoming.recv().await
+        else {
+            return Err("expected stream request".into());
+        };
+        assert_eq!(payload, b"logs");
+        for i in 0u8..4 {
+            responder.stream_item(id, vec![i; 32]).await?;
+        }
+        responder.stream_end(id, None).await?;
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    });
+
+    let mut stream = conn
+        .handle
+        .request_stream(b"logs".to_vec(), Priority::Stream);
+    let mut items = Vec::new();
+    while let Some(item) = tokio::time::timeout(Duration::from_secs(5), stream.next()).await? {
+        items.push(item?);
+    }
+    assert_eq!(items.len(), 4);
+    for (i, item) in items.iter().enumerate() {
+        assert_eq!(item, &vec![i as u8; 32]);
+    }
+    handler.await??;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_request_with_body_delivers_items_and_end_to_server()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (_server, mut conn, client) =
+        connect_raw(ServerOpts::default(), default_client_config()?).await?;
+
+    let server_task = tokio::spawn(async move {
+        let Some(Incoming::Request { id, payload, .. }) = conn.incoming.recv().await else {
+            return Err("expected Request".into());
+        };
+        assert_eq!(payload, b"upload");
+        assert_eq!(id % 2, 1, "client request id must be odd");
+
+        let mut received = Vec::new();
+        for _ in 0..5 {
+            match conn.incoming.recv().await {
+                Some(Incoming::Body {
+                    id: body_id,
+                    payload,
+                }) => {
+                    assert_eq!(body_id, id);
+                    received.push(payload);
+                }
+                other => return Err(format!("expected Body, got {other:?}").into()),
+            }
+        }
+        match conn.incoming.recv().await {
+            Some(Incoming::BodyEnd {
+                id: end_id,
+                error: None,
+            }) => assert_eq!(end_id, id),
+            other => return Err(format!("expected BodyEnd(None), got {other:?}").into()),
+        }
+        let summary = format!("got:{}", received.len()).into_bytes();
+        conn.handle.respond(id, summary).await?;
+        Ok::<Vec<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>>(received)
+    });
+
+    let items: Vec<Vec<u8>> = (0u8..5).map(|i| vec![i; 16]).collect();
+    let body = futures_util::stream::iter(items.clone());
+    let resp = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.request_with_body(b"upload".to_vec(), Priority::Stream, body),
+    )
+    .await??;
+    assert_eq!(resp, b"got:5");
+    let received = tokio::time::timeout(Duration::from_secs(5), server_task).await???;
+    assert_eq!(received, items);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_request_with_body_delivers_items_and_end_to_client()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (_server, conn, client) =
+        connect_raw(ServerOpts::default(), default_client_config()?).await?;
+    let mut client_incoming = client.incoming_requests();
+
+    let client_task = tokio::spawn(async move {
+        let Some((Incoming::Request { id, payload, .. }, responder)) = client_incoming.recv().await
+        else {
+            return Err("expected Request".into());
+        };
+        assert_eq!(payload, b"firmware");
+        assert_eq!(id % 2, 0, "server request id must be even");
+
+        let mut received = Vec::new();
+        for _ in 0..5 {
+            match client_incoming.recv().await {
+                Some((
+                    Incoming::Body {
+                        id: body_id,
+                        payload,
+                    },
+                    _,
+                )) => {
+                    assert_eq!(body_id, id);
+                    received.push(payload);
+                }
+                other => return Err(format!("expected Body, got {other:?}").into()),
+            }
+        }
+        match client_incoming.recv().await {
+            Some((
+                Incoming::BodyEnd {
+                    id: end_id,
+                    error: None,
+                },
+                _,
+            )) => assert_eq!(end_id, id),
+            other => return Err(format!("expected BodyEnd(None), got {other:?}").into()),
+        }
+        responder.respond(id, b"flashed".to_vec()).await?;
+        Ok::<Vec<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>>(received)
+    });
+
+    let items: Vec<Vec<u8>> = (10u8..15).map(|i| vec![i; 24]).collect();
+    let body = futures_util::stream::iter(items.clone());
+    let resp = tokio::time::timeout(
+        Duration::from_secs(5),
+        conn.handle
+            .request_with_body(b"firmware".to_vec(), Priority::Bulk, body),
+    )
+    .await??;
+    assert_eq!(resp, b"flashed");
+    let received = tokio::time::timeout(Duration::from_secs(5), client_task).await???;
+    assert_eq!(received, items);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn early_answer_stops_pulling_request_body()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (_server, mut conn, client) =
+        connect_raw(ServerOpts::default(), default_client_config()?).await?;
+
+    let server_task = tokio::spawn(async move {
+        let Some(Incoming::Request { id, .. }) = conn.incoming.recv().await else {
+            return Err("expected Request".into());
+        };
+        // Read the first item, then answer immediately before the rest of the body.
+        let Some(Incoming::Body { id: body_id, .. }) = conn.incoming.recv().await else {
+            return Err("expected first Body".into());
+        };
+        assert_eq!(body_id, id);
+        conn.handle.respond(id, b"rejected-early".to_vec()).await?;
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    });
+
+    let pulled = Arc::new(AtomicUsize::new(0));
+    let pulled_stream = Arc::clone(&pulled);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let gate_stream = Arc::clone(&gate);
+    let body = Box::pin(futures_util::stream::unfold(0usize, move |idx| {
+        let pulled = Arc::clone(&pulled_stream);
+        let gate = Arc::clone(&gate_stream);
+        async move {
+            if idx >= 10 {
+                return None;
+            }
+            if idx >= 1 {
+                // Wait for the gate; the early response must stop polling before this fires.
+                gate.notified().await;
+            }
+            pulled.fetch_add(1, Ordering::SeqCst);
+            Some((vec![idx as u8; 8], idx + 1))
+        }
+    }));
+
+    let resp = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.request_with_body(b"early".to_vec(), Priority::Normal, body),
+    )
+    .await??;
+    assert_eq!(resp, b"rejected-early");
+    assert_eq!(pulled.load(Ordering::SeqCst), 1);
+    server_task.await??;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn events_work_in_both_directions() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (_server, mut conn, client) =
+        connect_raw(ServerOpts::default(), default_client_config()?).await?;
+    let mut client_events = client.incoming_events();
+
+    client
+        .send_event(b"from-client".to_vec(), Priority::Normal)
+        .await?;
+    conn.handle
+        .send_event(b"from-server".to_vec(), Priority::Normal)
+        .await?;
+
+    let server_got = tokio::time::timeout(Duration::from_secs(5), conn.incoming.recv())
+        .await?
+        .ok_or("server incoming closed")?;
+    assert_eq!(
+        server_got,
+        Incoming::Event {
+            priority: Priority::Normal,
+            payload: b"from-client".to_vec(),
+        }
+    );
+
+    let client_got = tokio::time::timeout(Duration::from_secs(5), client_events.recv())
+        .await?
+        .ok_or("client events closed")?;
+    assert_eq!(client_got, b"from-server");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_requests_both_ways_do_not_mix_answers()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let (_server, mut conn, client) =
+        connect_raw(ServerOpts::default(), default_client_config()?).await?;
+    let client = Arc::new(client);
+    let mut client_incoming = client.incoming_requests();
+    let server_handle = conn.handle.clone();
+
+    let server_responder = tokio::spawn(async move {
+        let mut seen = 0usize;
+        while let Some(inc) = conn.incoming.recv().await {
+            if let Incoming::Request { id, payload, .. } = inc {
+                assert_eq!(id % 2, 1, "client id must be odd");
+                seen += 1;
+                let handle = conn.handle.clone();
+                tokio::spawn(async move {
+                    let mut reply = b"srv:".to_vec();
+                    reply.extend_from_slice(&payload);
+                    let _ = handle.respond(id, reply).await;
+                });
+                if seen == 20 {
+                    break;
+                }
+            }
+        }
+        (seen, conn.incoming)
+    });
+
+    let client_responder = tokio::spawn(async move {
+        let mut seen = 0usize;
+        while let Some((inc, responder)) = client_incoming.recv().await {
+            if let Incoming::Request { id, payload, .. } = inc {
+                assert_eq!(id % 2, 0, "server id must be even");
+                seen += 1;
+                tokio::spawn(async move {
+                    let mut reply = b"cli:".to_vec();
+                    reply.extend_from_slice(&payload);
+                    let _ = responder.respond(id, reply).await;
+                });
+                if seen == 20 {
+                    break;
+                }
+            }
+        }
+        seen
+    });
+
+    let mut client_calls = Vec::new();
+    let mut server_calls = Vec::new();
+    for i in 0..20 {
+        let c = Arc::clone(&client);
+        client_calls.push(tokio::spawn(async move {
+            let req = format!("c-{i}").into_bytes();
+            let resp = c.request(req, Priority::Normal).await?;
+            assert_eq!(resp, format!("srv:c-{i}").into_bytes());
+            Ok::<(), TransportError>(())
+        }));
+        let h = server_handle.clone();
+        server_calls.push(tokio::spawn(async move {
+            let req = format!("s-{i}").into_bytes();
+            let resp = h.request(req, Priority::Normal).await?;
+            assert_eq!(resp, format!("cli:s-{i}").into_bytes());
+            Ok::<(), TransportError>(())
+        }));
+    }
+
+    for task in client_calls {
+        tokio::time::timeout(Duration::from_secs(10), task).await???;
+    }
+    for task in server_calls {
+        tokio::time::timeout(Duration::from_secs(10), task).await???;
+    }
+    let (server_seen, _keep_incoming) =
+        tokio::time::timeout(Duration::from_secs(5), server_responder).await??;
+    assert_eq!(server_seen, 20);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), client_responder).await??,
+        20
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_server_request_is_refused_by_client_as_too_large()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut client_config = default_client_config()?;
+    client_config.max_message_size = 1024;
+    let (_server, conn, client) = connect_raw(ServerOpts::default(), client_config).await?;
+    let mut client_incoming = client.incoming_requests();
+
+    // Oversized server request must be rejected as MessageTooLarge without closing the connection.
+    let refused = tokio::time::timeout(
+        Duration::from_secs(5),
+        conn.handle.request(vec![9; 4096], Priority::Normal),
+    )
+    .await?;
+    assert!(
+        matches!(refused, Err(TransportError::MessageTooLarge { .. })),
+        "{refused:?}"
+    );
+
+    // A subsequent small request still works.
+    let responder_task = tokio::spawn(async move {
+        let Some((Incoming::Request { id, payload, .. }, responder)) = client_incoming.recv().await
+        else {
+            return Err("expected small request".into());
+        };
+        responder.respond(id, payload).await?;
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    });
+    let ok = tokio::time::timeout(
+        Duration::from_secs(5),
+        conn.handle.request(b"ok".to_vec(), Priority::Normal),
+    )
+    .await??;
+    assert_eq!(ok, b"ok");
+    responder_task.await??;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_nobody_reads_are_refused_without_holding_up_answers()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut config = default_client_config()?;
+    config.event_capacity = 1;
+    let (_server, conn, client) = connect_raw(ServerOpts::default(), config).await?;
+    // Subscribed, but the handler never reads.
+    let _unread = client.incoming_requests();
+
+    let ServerConnection {
+        handle,
+        mut incoming,
+        ..
+    } = conn;
+    let echo = {
+        let handle = handle.clone();
+        tokio::spawn(async move {
+            while let Some(msg) = incoming.recv().await {
+                if let Incoming::Request { id, payload, .. } = msg {
+                    handle.respond(id, payload).await?;
+                }
+            }
+            Ok::<(), TransportError>(())
+        })
+    };
+
+    let mut flood = Vec::new();
+    for i in 0..8u8 {
+        let handle = handle.clone();
+        flood.push(tokio::spawn(async move {
+            handle.request(vec![i], Priority::Normal).await
+        }));
+    }
+
+    let resp = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.request(b"mine".to_vec(), Priority::Normal),
+    )
+    .await??;
+    assert_eq!(resp, b"mine");
+
+    // Requests the queue took wait for a handler that never comes; the rest are refused.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut refused = 0;
+    for task in flood {
+        if let Ok(result) = tokio::time::timeout_at(deadline, task).await
+            && result?.is_err()
+        {
+            refused += 1;
+        }
+    }
+    assert!(refused > 0, "a full queue must refuse requests");
+    echo.abort();
     Ok(())
 }

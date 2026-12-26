@@ -1,11 +1,26 @@
 //! Established connections shared by client and server.
 
 mod core;
+mod dispatch;
+mod peer;
 pub(crate) mod setup;
+mod stream;
 
 pub(crate) use self::core::{Core, Inbound};
+pub(crate) use dispatch::refuse;
+pub use peer::Incoming;
+pub(crate) use peer::Peer;
 pub(crate) use pv_link_core::crypto::{RxCipher, TxCipher};
 pub use pv_link_core::session::CloseInfo;
+pub use stream::ResponseStream;
+
+/// A value handed to a caller that stopped waiting (its receiver is gone) has nowhere to go;
+/// that is no error of the transport, so it is only traced.
+pub(crate) fn unclaimed<E>(handed: Result<(), E>, what: &'static str) {
+    if handed.is_err() {
+        tracing::trace!(what, "receiver gone, value dropped");
+    }
+}
 
 use crate::error::TransportError;
 use crate::frame::{Limits, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE};

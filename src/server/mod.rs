@@ -3,19 +3,19 @@
 mod config;
 mod handle;
 
+pub use crate::connection::{Incoming, ResponseStream};
 pub use config::ServerConfig;
-pub use handle::{ConnectionHandle, Incoming, IncomingReceiver};
+pub use handle::{ConnectionHandle, IncomingReceiver};
 
 use crate::auth::ServerAuth;
 use crate::connection::setup::{abandon, receive};
-use crate::connection::{ConnectionId, Core};
+use crate::connection::{ConnectionId, Core, Peer};
 use crate::crypto::PublicKey;
 use crate::error::TransportError;
 use crate::link::{Link, TungsteniteLink};
 use futures_util::{Sink, SinkExt, Stream};
-use parking_lot::Mutex;
+use pv_link_core::ids::Role;
 use pv_link_core::setup::{Established, ServerNext, ServerSetup, SetupError};
-use std::collections::HashMap;
 use std::fmt::Display;
 use std::sync::Arc;
 use tokio_tungstenite::tungstenite::protocol::Message;
@@ -72,10 +72,10 @@ where
         done.peer_limits,
         id,
     );
+    let (peer, incoming_rx) = Peer::start(core, inbound, Role::Acceptor);
     let handle = ConnectionHandle {
-        core,
+        peer: Arc::clone(&peer),
         peer_key: done.peer_key,
-        inflight: Arc::new(Mutex::new(HashMap::new())),
     };
     tracing::debug!(connection = %id, peer = %done.peer_key, "client connected");
     Ok(ServerConnection {
@@ -83,8 +83,8 @@ where
         peer_key: done.peer_key,
         auth_payload: done.payload,
         incoming: IncomingReceiver {
-            rx: inbound,
-            handle: handle.clone(),
+            rx: incoming_rx,
+            peer,
         },
         handle,
     })

@@ -398,7 +398,7 @@ async fn timer(core: Arc<Core>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use pv_link_core::crypto::{Keypair, NoiseHandshake};
 
@@ -407,7 +407,7 @@ mod tests {
     }
 
     /// A connection core and the peer's session on the other end of the same Noise handshake.
-    fn test_pair(
+    pub(crate) fn test_pair(
         chunk_size: usize,
         queue_capacity: usize,
     ) -> Result<(Arc<Core>, Session), TransportError> {
@@ -448,6 +448,17 @@ mod tests {
             core.clock.now(),
         );
         Ok((core, peer))
+    }
+
+    /// Everything `core` has queued so far, as the peer on the other end receives it.
+    pub(crate) fn delivered(core: &Core, peer: &mut Session) -> Vec<Event> {
+        let mut events = Vec::new();
+        while let (Ok(Some(Transmit::Chunk { bytes, .. })), _) = core.poll_transmit() {
+            peer.on_message(LinkMessage::Binary(bytes), core.clock.now())
+                .expect("the peer reads what the core seals");
+            events.extend(std::iter::from_fn(|| peer.poll_event()));
+        }
+        events
     }
 
     #[tokio::test]
