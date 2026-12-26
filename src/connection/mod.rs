@@ -1,17 +1,28 @@
 //! Established connections shared by client and server.
 
+#[cfg(feature = "ws")]
 mod core;
+#[cfg(feature = "ws")]
 mod dispatch;
+#[cfg(feature = "ws")]
 mod peer;
+pub(crate) mod routing;
 pub(crate) mod setup;
+#[cfg(feature = "ws")]
 mod stream;
+pub(crate) mod table;
 
+#[cfg(feature = "ws")]
 pub(crate) use self::core::{Core, Inbound};
+#[cfg(feature = "ws")]
 pub(crate) use dispatch::refuse;
-pub use peer::Incoming;
+#[cfg(feature = "ws")]
 pub(crate) use peer::Peer;
+#[cfg(any(feature = "ws", test))]
 pub(crate) use pv_link_core::crypto::{RxCipher, TxCipher};
 pub use pv_link_core::session::CloseInfo;
+pub use routing::Incoming;
+#[cfg(feature = "ws")]
 pub use stream::ResponseStream;
 
 /// A value handed to a caller that stopped waiting (its receiver is gone) has nowhere to go;
@@ -24,11 +35,11 @@ pub(crate) fn unclaimed<E>(handed: Result<(), E>, what: &'static str) {
 
 use crate::error::TransportError;
 use crate::frame::{Limits, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE};
-use crate::runtime::Duration;
 use pv_link_core::session::SessionConfig;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 /// Process-unique identifier of one physical connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -96,4 +107,25 @@ impl ConnectionLimits {
             heartbeat_timeout: self.heartbeat_timeout,
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_cipher_pair() -> ((TxCipher, RxCipher), (TxCipher, RxCipher)) {
+    use crate::crypto::{Keypair, NoiseHandshake};
+    let client_key = Keypair::generate().expect("test client key");
+    let server_key = Keypair::generate().expect("test server key");
+    let mut init = NoiseHandshake::initiator(&client_key).expect("test noise init");
+    let mut resp = NoiseHandshake::responder(&server_key).expect("test noise resp");
+    let m1 = init.write().expect("test noise m1");
+    resp.read(&m1).expect("test noise read m1");
+    let m2 = resp.write().expect("test noise m2");
+    init.read(&m2).expect("test noise read m2");
+    let m3 = init.write().expect("test noise m3");
+    resp.read(&m3).expect("test noise read m3");
+    let (tx, rx) = init.into_transport().expect("test noise init transport");
+    let (peer_tx, peer_rx) = resp.into_transport().expect("test noise resp transport");
+    (
+        (TxCipher::Noise(tx), RxCipher::Noise(rx)),
+        (TxCipher::Noise(peer_tx), RxCipher::Noise(peer_rx)),
+    )
 }

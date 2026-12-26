@@ -18,6 +18,8 @@ crypto = ["dep:zeroize", "dep:parking_lot", "dep:tracing"]
 ws = ["crypto", "dep:tokio-util", "dep:url", "dep:futures-util", "dep:tokio-tungstenite", "dep:gloo-net"]
 # Server side (native only).
 server = ["ws"]
+# Blocking std::net client (native only, no tokio runtime required); implies `crypto`.
+blocking = ["crypto", "dep:getrandom"]
 # Unencrypted channel for tests only. Never enable in production builds.
 insecure-plain = ["ws", "pv_link_core/insecure-plain"]
 
@@ -41,6 +43,7 @@ zeroize = { version = "1.9.2", optional = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { version = "1.55.0", features = ["sync", "macros", "time", "rt"] }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-native-roots"], optional = true }
+getrandom = { version = "0.4", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 tokio = { version = "1.55.0", features = ["sync", "macros"] }
@@ -65,3 +68,7 @@ required-features = ["ws"]
 [[test]]
 name = "config"
 required-features = ["server"]
+
+[[test]]
+name = "blocking"
+required-features = ["server", "blocking"]

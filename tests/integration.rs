@@ -1,3 +1,6 @@
+mod common;
+
+use common::RawServer;
 use parking_lot::Mutex;
 use pv_link::auth::{AuthDecision, ClientAuth, ServerAuth};
 use pv_link::client::{
@@ -1340,62 +1343,15 @@ async fn a_profile_without_a_key_keeps_the_pinned_one()
 // Symmetric directions and bidirectional streams
 // ---------------------------------------------------------------------------
 
-struct RawServer {
-    addr: SocketAddr,
-    key: PublicKey,
-    connections: mpsc::Receiver<ServerConnection>,
-    shutdown: CancellationToken,
-}
-
-impl Drop for RawServer {
-    fn drop(&mut self) {
-        self.shutdown.cancel();
-    }
-}
-
 async fn start_raw_server(
     opts: ServerOpts,
 ) -> Result<RawServer, Box<dyn std::error::Error + Send + Sync>> {
     let keypair = Keypair::generate()?;
-    let key = keypair.public;
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
     let mut config = ServerConfig::new("TEST", opts.protocol_version, keypair)?;
     if let Some(max) = opts.max_message_size {
         config.max_message_size = max;
     }
-    let config = Arc::new(config);
-    let auth = opts.auth;
-    let (tx, rx) = mpsc::channel(8);
-    let shutdown = CancellationToken::new();
-    let shutdown_task = shutdown.clone();
-
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = shutdown_task.cancelled() => break,
-                res = listener.accept() => {
-                    let Ok((tcp, _)) = res else { break };
-                    let config = Arc::clone(&config);
-                    let auth = Arc::clone(&auth);
-                    let tx = tx.clone();
-                    tokio::spawn(async move {
-                        let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else { return };
-                        if let Ok(conn) = pv_link::accept(ws, config, auth).await {
-                            let _ = tx.send(conn).await;
-                        }
-                    });
-                }
-            }
-        }
-    });
-
-    Ok(RawServer {
-        addr,
-        key,
-        connections: rx,
-        shutdown,
-    })
+    common::start_raw_server(config, opts.auth).await
 }
 
 async fn connect_raw(

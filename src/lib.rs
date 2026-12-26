@@ -19,6 +19,7 @@
 //! | `ws`             | ✓       | WebSocket client (native and wasm32); implies `crypto` |
 //! | `crypto`         | ✓       | Noise XX, keys, fingerprints, key stores            |
 //! | `server`         |         | Server side `accept` (native only)                  |
+//! | `blocking`       |         | Blocking `std::net` client (native only, std threads) |
 //! | `insecure-plain` |         | Unencrypted channel for tests only                  |
 //!
 //! ## Client
@@ -48,7 +49,7 @@ pub mod runtime;
 #[cfg(feature = "crypto")]
 pub mod crypto;
 
-#[cfg(feature = "ws")]
+#[cfg(any(feature = "ws", all(feature = "blocking", not(target_arch = "wasm32"))))]
 mod connection;
 #[cfg(feature = "ws")]
 mod link;
@@ -58,6 +59,9 @@ pub mod client;
 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod server;
+
+#[cfg(all(feature = "blocking", not(target_arch = "wasm32")))]
+pub mod blocking;
 
 pub use auth::{AuthDecision, ClientAuth, NoAuth};
 pub use error::TransportError;
@@ -77,7 +81,12 @@ pub use client::{
     TransportClient, TransportState,
 };
 #[cfg(feature = "ws")]
-pub use connection::{CloseInfo, ConnectionId, Incoming, ResponseStream};
+pub use connection::ResponseStream;
+#[cfg(any(feature = "ws", all(feature = "blocking", not(target_arch = "wasm32"))))]
+pub use connection::{CloseInfo, ConnectionId, Incoming};
 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub use server::{ConnectionHandle, IncomingReceiver, ServerConfig, ServerConnection, accept};
+
+#[cfg(all(feature = "blocking", not(target_arch = "wasm32")))]
+pub use blocking::{BlockingAuth, BlockingClient, BlockingConfig, BlockingResponder};

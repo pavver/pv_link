@@ -19,7 +19,8 @@ WebSocket (tokio-tungstenite / gloo-net)
 |---|---|
 | Native (tokio): client and server | works |
 | Browser (wasm, `gloo-net`): client | works |
-| ESP-IDF: client to a server, server for LAN clients | planned |
+| Blocking (`std::net`, feature `blocking`): client | works (host-tested against tokio server; ESP-IDF base) |
+| ESP-IDF: LAN server | planned |
 
 ## Features
 
@@ -37,6 +38,7 @@ WebSocket (tokio-tungstenite / gloo-net)
 | `ws` | yes | WebSocket client (native and wasm32); implies `crypto` |
 | `crypto` | yes | key stores (keys and Noise come from the core) |
 | `server` | no | server side `accept`, native only |
+| `blocking` | no | blocking `std::net` client (native only, no tokio runtime required); implies `crypto` |
 | `insecure-plain` | no | unencrypted channel, tests only |
 
 ## Use

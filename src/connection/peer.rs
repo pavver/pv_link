@@ -1,40 +1,20 @@
 //! Symmetric connection peer shared by client and server.
 
 use super::dispatch::{deliver, dispatch};
+use super::routing::Incoming;
 use super::stream::OpenedStream;
+use super::table::RequestTable;
 use super::{CloseInfo, ConnectionId, ConnectionLimits, Core, Inbound};
 use crate::error::TransportError;
 use crate::frame::{ChunkKind, CloseReason, ErrorCode, Priority};
 use crate::runtime::{Duration, Instant, MaybeSend, sleep_until, spawn_detached};
 use futures_util::{Stream, StreamExt};
 use parking_lot::Mutex;
-use pv_link_core::ids::{RequestIds, Role};
+use pv_link_core::ids::Role;
 use std::collections::HashMap;
 use std::pin::pin;
 use std::sync::Arc;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
-
-/// Message received from the peer over an established connection.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Incoming {
-    /// A request; answer with `respond`, `stream_item` + `stream_end`, or `send_error`.
-    Request {
-        id: u32,
-        priority: Priority,
-        payload: Vec<u8>,
-    },
-    /// One item of the peer's request upload body.
-    Body { id: u32, payload: Vec<u8> },
-    /// End of the peer's request upload body (`error` is `Some` on a non-empty error payload).
-    BodyEnd { id: u32, error: Option<Vec<u8>> },
-    /// An uncorrelated event from the peer.
-    Event {
-        priority: Priority,
-        payload: Vec<u8>,
-    },
-    /// The peer cancelled request / stream `id`.
-    Cancel { id: u32 },
-}
 
 pub(super) enum Pending {
     Single(oneshot::Sender<Result<Vec<u8>, TransportError>>),
@@ -45,16 +25,11 @@ pub(super) enum Pending {
     },
 }
 
-struct Table {
-    ids: RequestIds,
-    pending: HashMap<u32, Pending>,
-}
-
 /// Shared request/response/stream layer over one [`Core`], parameterized by [`Role`].
 pub(crate) struct Peer {
     core: Arc<Core>,
     role: Role,
-    table: Mutex<Table>,
+    table: Mutex<RequestTable<Pending>>,
     /// Priorities of incoming peer requests still unanswered (responses inherit them).
     inflight: Mutex<HashMap<u32, Priority>>,
     idle: Notify,
@@ -72,10 +47,7 @@ impl Peer {
         let peer = Arc::new(Self {
             core,
             role,
-            table: Mutex::new(Table {
-                ids: RequestIds::new(role),
-                pending: HashMap::new(),
-            }),
+            table: Mutex::new(RequestTable::new(role)),
             inflight: Mutex::new(HashMap::new()),
             idle: Notify::new(),
         });
@@ -276,11 +248,7 @@ impl Peer {
         error: Option<Vec<u8>>,
     ) -> Result<(), TransportError> {
         let priority = self.take_priority(id);
-        let payload = match error {
-            Some(e) if e.is_empty() => vec![0],
-            Some(e) => e,
-            None => Vec::new(),
-        };
+        let payload = super::routing::stream_end_payload(error);
         self.core
             .send(ChunkKind::StreamEnd, priority, id, payload)
             .await
@@ -320,27 +288,20 @@ impl Peer {
     // ---------------------------------------------------------------------
 
     fn register(&self, entry: Pending) -> u32 {
-        let mut table = self.table.lock();
-        loop {
-            let id = table.ids.next_id();
-            if let std::collections::hash_map::Entry::Vacant(slot) = table.pending.entry(id) {
-                slot.insert(entry);
-                return id;
-            }
-        }
+        self.table.lock().register(entry)
     }
 
     pub(super) fn take_pending(&self, id: u32) -> Option<Pending> {
         let mut table = self.table.lock();
-        let entry = table.pending.remove(&id);
-        if table.pending.is_empty() {
+        let entry = table.take(id);
+        if table.is_empty() {
             self.idle.notify_waiters();
         }
         entry
     }
 
     pub(super) fn stream_sender(&self, id: u32) -> Option<mpsc::Sender<Vec<u8>>> {
-        match self.table.lock().pending.get(&id) {
+        match self.table.lock().get(id) {
             Some(Pending::Stream { items, .. }) => Some(items.clone()),
             _ => None,
         }
@@ -361,10 +322,7 @@ impl Peer {
     }
 
     pub(super) fn fail_all(&self, error: TransportError) {
-        let drained: Vec<Pending> = {
-            let mut table = self.table.lock();
-            table.pending.drain().map(|(_, p)| p).collect()
-        };
+        let drained = self.table.lock().drain();
         for entry in drained {
             deliver(entry, Err(error.clone()));
         }
@@ -372,7 +330,7 @@ impl Peer {
     }
 
     fn has_pending(&self) -> bool {
-        !self.table.lock().pending.is_empty()
+        !self.table.lock().is_empty()
     }
 
     fn request_priority(&self, id: u32) -> Priority {

@@ -1,6 +1,6 @@
 use super::backoff::{BackoffStrategy, ExponentialBackoff};
 use crate::connection::ConnectionLimits;
-use crate::connection::setup::validate_protocol_string;
+use crate::connection::setup::validate_protocol;
 use crate::error::TransportError;
 use crate::frame::{
     DEFAULT_CHUNK_SIZE, DEFAULT_FLOW_WINDOW, DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MAX_PARTIAL_MESSAGES,
@@ -103,8 +103,7 @@ impl ClientConfig {
 
     /// Check names and limits; call again after changing fields.
     pub fn validate(&self) -> Result<(), TransportError> {
-        validate_protocol_string("protocol name", &self.protocol_name)?;
-        validate_protocol_string("protocol version", &self.protocol_version)?;
+        validate_protocol(&self.protocol_name, &self.protocol_version)?;
         self.limits().validate()
     }
 

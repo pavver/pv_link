@@ -1,11 +1,14 @@
 //! Symmetric inbound message dispatcher for a [`Peer`].
 
-use super::peer::{Incoming, Peer, Pending};
+use super::peer::{Peer, Pending};
+use super::routing::{
+    Incoming, MessageRoute, TooLargeRoute, refusal, route_message, route_too_large,
+};
 use super::{Inbound, unclaimed};
 use crate::error::TransportError;
-use crate::frame::{ChunkKind, ErrorCode, Message, Priority};
+use crate::frame::{ChunkKind, ErrorCode, Message};
 use crate::runtime::spawn_detached;
-use pv_link_core::ids::{Role, owner};
+use pv_link_core::ids::Role;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
@@ -18,14 +21,13 @@ pub(super) async fn dispatch(
 ) {
     let max = peer.limits().max_message_size;
     let my_role = peer.role();
-    let peer_role = my_role.peer();
     while let Some(msg) = inbound.recv().await {
         match msg {
             Inbound::Message(message) => {
-                on_message(&peer, &incoming, my_role, peer_role, message, max).await;
+                on_message(&peer, &incoming, my_role, message, max).await;
             }
             Inbound::TooLarge { kind, id } => {
-                on_too_large(&peer, my_role, peer_role, kind, id, max).await;
+                on_too_large(&peer, my_role, kind, id, max).await;
             }
         }
     }
@@ -36,7 +38,6 @@ async fn on_message(
     peer: &Arc<Peer>,
     incoming: &mpsc::Sender<Incoming>,
     my_role: Role,
-    peer_role: Role,
     msg: Message,
     max: usize,
 ) {
@@ -46,70 +47,58 @@ async fn on_message(
         id,
         payload,
     } = msg;
-    let id_owner = owner(id);
-    match kind {
-        ChunkKind::Event | ChunkKind::ClientEvent => {
+    match route_message(kind, id, my_role) {
+        MessageRoute::Event => {
             forward(peer, incoming, Incoming::Event { priority, payload }).await;
         }
-        _ if id_owner == Some(peer_role) => {
-            on_peer_request(peer, incoming, kind, priority, id, payload).await;
+        MessageRoute::PeerRequest => on_peer_request(peer, incoming, id, priority, payload),
+        MessageRoute::PeerBody => {
+            forward(peer, incoming, Incoming::Body { id, payload }).await;
         }
-        _ if id_owner == Some(my_role) => on_answer(peer, kind, id, payload, max).await,
-        _ => ignore(peer, kind, id),
-    }
-}
-
-/// A message about a request the peer started: the request, its upload body or its cancel.
-async fn on_peer_request(
-    peer: &Arc<Peer>,
-    incoming: &mpsc::Sender<Incoming>,
-    kind: ChunkKind,
-    priority: Priority,
-    id: u32,
-    payload: Vec<u8>,
-) {
-    match kind {
-        ChunkKind::Request => {
-            peer.record_inflight(id, priority);
-            let request = Incoming::Request {
-                id,
-                priority,
-                payload,
-            };
-            // Never wait here: answers to our own requests come through this same loop.
-            if incoming.try_send(request).is_err() {
-                refuse(peer, id, ErrorCode::Unavailable);
-            }
-        }
-        ChunkKind::StreamItem => forward(peer, incoming, Incoming::Body { id, payload }).await,
-        ChunkKind::StreamEnd => {
+        MessageRoute::PeerBodyEnd => {
             let error = (!payload.is_empty()).then_some(payload);
             forward(peer, incoming, Incoming::BodyEnd { id, error }).await;
         }
-        ChunkKind::Cancel => {
+        MessageRoute::PeerCancel => {
             peer.remove_inflight(id);
             forward(peer, incoming, Incoming::Cancel { id }).await;
         }
-        other => ignore(peer, other, id),
+        MessageRoute::AnswerStreamItem => on_answer_stream_item(peer, id, payload).await,
+        MessageRoute::AnswerTerminal => on_answer_terminal(peer, kind, id, payload, max),
+        MessageRoute::Ignore => ignore(peer, kind, id),
     }
 }
 
-/// A message about a request this side started: a streamed item or the last word on it.
-async fn on_answer(peer: &Peer, kind: ChunkKind, id: u32, payload: Vec<u8>, max: usize) {
-    match kind {
-        ChunkKind::StreamItem => {
-            if let Some(tx) = peer.stream_sender(id) {
-                // Backpressure: a slow stream consumer slows down reading; items already
-                // received before close must still be delivered.
-                unclaimed(tx.send(payload).await, "stream item");
-            }
-        }
-        ChunkKind::Response | ChunkKind::StreamEnd | ChunkKind::Error => {
-            if let Some(entry) = peer.take_pending(id) {
-                answer(entry, kind, payload, max);
-            }
-        }
-        other => ignore(peer, other, id),
+fn on_peer_request(
+    peer: &Arc<Peer>,
+    incoming: &mpsc::Sender<Incoming>,
+    id: u32,
+    priority: crate::frame::Priority,
+    payload: Vec<u8>,
+) {
+    peer.record_inflight(id, priority);
+    let request = Incoming::Request {
+        id,
+        priority,
+        payload,
+    };
+    // Never wait here: answers to our own requests come through this same loop.
+    if incoming.try_send(request).is_err() {
+        refuse(peer, id, ErrorCode::Unavailable);
+    }
+}
+
+async fn on_answer_stream_item(peer: &Peer, id: u32, payload: Vec<u8>) {
+    if let Some(tx) = peer.stream_sender(id) {
+        // Backpressure: a slow stream consumer slows down reading; items already
+        // received before close must still be delivered.
+        unclaimed(tx.send(payload).await, "stream item");
+    }
+}
+
+fn on_answer_terminal(peer: &Peer, kind: ChunkKind, id: u32, payload: Vec<u8>, max: usize) {
+    if let Some(entry) = peer.take_pending(id) {
+        answer(entry, kind, payload, max);
     }
 }
 
@@ -117,28 +106,22 @@ fn ignore(peer: &Peer, kind: ChunkKind, id: u32) {
     tracing::debug!(connection = %peer.id(), ?kind, id, "ignoring unexpected message from peer");
 }
 
-async fn on_too_large(
-    peer: &Arc<Peer>,
-    my_role: Role,
-    peer_role: Role,
-    kind: ChunkKind,
-    id: u32,
-    max: usize,
-) {
-    let id_owner = owner(id);
-    if id_owner == Some(my_role) {
-        tracing::debug!(connection = %peer.id(), ?kind, id, "dropping oversized answer");
-        if let Some(entry) = peer.take_pending(id) {
-            peer.send_cancel(id);
-            deliver(entry, Err(TransportError::MessageTooLarge { max }));
+async fn on_too_large(peer: &Arc<Peer>, my_role: Role, kind: ChunkKind, id: u32, max: usize) {
+    match route_too_large(kind, id, my_role) {
+        TooLargeRoute::FailAndCancel => {
+            tracing::debug!(connection = %peer.id(), ?kind, id, "dropping oversized answer");
+            if let Some(entry) = peer.take_pending(id) {
+                peer.send_cancel(id);
+                deliver(entry, Err(TransportError::MessageTooLarge { max }));
+            }
         }
-    } else if id_owner == Some(peer_role)
-        && matches!(kind, ChunkKind::Request | ChunkKind::StreamItem)
-    {
-        tracing::debug!(connection = %peer.id(), ?kind, id, "peer message too large");
-        refuse(peer, id, ErrorCode::MessageTooLarge);
-    } else {
-        tracing::debug!(connection = %peer.id(), ?kind, id, "dropping oversized message");
+        TooLargeRoute::Refuse => {
+            tracing::debug!(connection = %peer.id(), ?kind, id, "peer message too large");
+            refuse(peer, id, ErrorCode::MessageTooLarge);
+        }
+        TooLargeRoute::Drop => {
+            tracing::debug!(connection = %peer.id(), ?kind, id, "dropping oversized message");
+        }
     }
 }
 
@@ -197,18 +180,11 @@ fn answer(entry: Pending, kind: ChunkKind, payload: Vec<u8>, max: usize) {
     }
 }
 
-/// The error an `Error` chunk from the peer stands for.
-fn refusal(payload: &[u8], max: usize) -> TransportError {
-    match payload.first().copied().and_then(ErrorCode::from_u8) {
-        Some(ErrorCode::MessageTooLarge) => TransportError::MessageTooLarge { max },
-        _ => TransportError::Protocol("peer refused the request".into()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::connection::core::tests::{delivered, test_pair};
+    use crate::frame::Priority;
     use pv_link_core::session::Event;
     use tokio::sync::oneshot;
 
@@ -410,17 +386,5 @@ mod tests {
             rx.try_recv().ok(),
             Some(Err(TransportError::MessageTooLarge { max: 16 }))
         );
-    }
-
-    #[test]
-    fn refusals_name_too_large_messages_and_nothing_else() {
-        let too_large = [ErrorCode::MessageTooLarge as u8];
-        assert_eq!(
-            refusal(&too_large, 8),
-            TransportError::MessageTooLarge { max: 8 }
-        );
-        for payload in [&[][..], &[ErrorCode::Unavailable as u8], &[0], &[99]] {
-            assert!(matches!(refusal(payload, 8), TransportError::Protocol(_)));
-        }
     }
 }

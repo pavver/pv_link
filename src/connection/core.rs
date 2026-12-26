@@ -400,7 +400,6 @@ async fn timer(core: Arc<Core>) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use pv_link_core::crypto::{Keypair, NoiseHandshake};
 
     fn test_core(chunk_size: usize, queue_capacity: usize) -> Result<Arc<Core>, TransportError> {
         Ok(test_pair(chunk_size, queue_capacity)?.0)
@@ -411,18 +410,7 @@ pub(crate) mod tests {
         chunk_size: usize,
         queue_capacity: usize,
     ) -> Result<(Arc<Core>, Session), TransportError> {
-        let client_key = Keypair::generate()?;
-        let server_key = Keypair::generate()?;
-        let mut init = NoiseHandshake::initiator(&client_key)?;
-        let mut resp = NoiseHandshake::responder(&server_key)?;
-        let m1 = init.write()?;
-        resp.read(&m1)?;
-        let m2 = resp.write()?;
-        init.read(&m2)?;
-        let m3 = init.write()?;
-        resp.read(&m3)?;
-        let (tx, rx) = init.into_transport()?;
-        let (peer_tx, peer_rx) = resp.into_transport()?;
+        let ((tx, rx), (peer_tx, peer_rx)) = crate::connection::test_cipher_pair();
         let limits = ConnectionLimits {
             chunk_size,
             max_message_size: 1 << 20,
@@ -434,15 +422,15 @@ pub(crate) mod tests {
             heartbeat_timeout: Duration::from_secs(10),
         };
         let core = Arc::new(Core::new(
-            TxCipher::Noise(tx),
-            RxCipher::Noise(rx),
+            tx,
+            rx,
             limits,
             limits.to_limits(),
             ConnectionId::next(),
         ));
         let peer = Session::new(
-            TxCipher::Noise(peer_tx),
-            RxCipher::Noise(peer_rx),
+            peer_tx,
+            peer_rx,
             limits.to_session_config(),
             limits.to_limits(),
             core.clock.now(),

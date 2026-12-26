@@ -135,11 +135,16 @@ impl Session {
 передбачено специфікацією v2. Ключ браузера генерується один раз. Перше з'єднання з пристроєм
 проходить із паролем панелі, далі ключ браузера впізнається.
 
-### 6.3 ESP-IDF (фіча `esp` у `pv_link`)
+### 6.3 ESP-IDF (фіча `blocking` у `pv_link`)
 
-- **Клієнт до сервера.** Окремий потік: `std::net::TcpStream` → мінімальний WebSocket-клієнт
-  (уже зроблений у пробі) → `Setup` → `Session`. Читання з таймаутом до `next_timeout()`, запис
-  через `poll_transmit`. Перепідключення з відкатом.
+- **Клієнт до сервера (зроблено, крок 7a, перевірено на хості проти tokio-сервера).** Фіча `blocking`
+  (`crypto` + `getrandom`, без середовища виконання tokio, без tungstenite й futures): окремий потік із `std::net::TcpStream` →
+  мінімальний WebSocket-клієнт (`src/blocking/ws.rs`, `ws://`, без `Sec-WebSocket-Accept`/SHA-1, бо
+  автентифікує Noise) → `ClientSetup` (`src/blocking/setup.rs`) → `Session` (`src/blocking/conn.rs`,
+  `BlockingClient` + `BlockingResponder`). Читання з таймаутом до `next_timeout()` (обмеженим коротким
+  тіком для пробудження записів), запис усіх готових `poll_transmit`, зворотний тиск на `Condvar`,
+  спільний маршрутизатор за парністю `id` (`connection/routing.rs`). Перепідключення лишається на
+  прошивці.
 - **Сервер у локальній мережі.** До 4 з'єднань. Кандидат — WebSocket у вбудованому `httpd`
   ESP-IDF (`EspHttpServer::ws_handler`, `CONFIG_HTTPD_WS_SUPPORT`): той самий порт 80 віддає
   статичні файли інтерфейсу. Запасний варіант — свій сервер на `std::net`. Вибір — після
