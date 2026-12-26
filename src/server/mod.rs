@@ -8,13 +8,13 @@ pub use handle::{ConnectionHandle, Incoming, IncomingReceiver};
 
 use crate::auth::ServerAuth;
 use crate::connection::setup::{abandon, receive};
-use crate::connection::{ConnectionId, Core, RxCipher, TxCipher};
+use crate::connection::{ConnectionId, Core};
 use crate::crypto::PublicKey;
 use crate::error::TransportError;
 use crate::link::{Link, TungsteniteLink};
 use futures_util::{Sink, SinkExt, Stream};
 use parking_lot::Mutex;
-use pv_link_core::setup::{ServerNext, ServerSetup, SetupError};
+use pv_link_core::setup::{Established, ServerNext, ServerSetup, SetupError};
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::sync::Arc;
@@ -55,7 +55,7 @@ where
             "handshake timed out".into(),
         ))
     });
-    let (peer_key, auth_payload, tx, rx) = match done {
+    let done = match done {
         Ok(done) => done,
         Err(e) => {
             abandon(&mut link).await;
@@ -64,17 +64,24 @@ where
     };
 
     let id = ConnectionId::next();
-    let (core, inbound) = Core::start(link, tx, rx, config.limits(), id);
+    let (core, inbound) = Core::start(
+        link,
+        done.tx,
+        done.rx,
+        config.limits(),
+        done.peer_limits,
+        id,
+    );
     let handle = ConnectionHandle {
         core,
-        peer_key,
+        peer_key: done.peer_key,
         inflight: Arc::new(Mutex::new(HashMap::new())),
     };
-    tracing::debug!(connection = %id, peer = %peer_key, "client connected");
+    tracing::debug!(connection = %id, peer = %done.peer_key, "client connected");
     Ok(ServerConnection {
         id,
-        peer_key,
-        auth_payload,
+        peer_key: done.peer_key,
+        auth_payload: done.payload,
         incoming: IncomingReceiver {
             rx: inbound,
             handle: handle.clone(),
@@ -88,9 +95,14 @@ async fn handshake<L: Link>(
     link: &mut L,
     config: &ServerConfig,
     auth: &dyn ServerAuth,
-) -> Result<(PublicKey, Vec<u8>, TxCipher, RxCipher), TransportError> {
+) -> Result<Established, TransportError> {
     let (name, version) = (&config.protocol_name, &config.protocol_version);
-    let setup = ServerSetup::new(name, version, &config.server_key, config.chunk_size);
+    let setup = ServerSetup::new(
+        name,
+        version,
+        &config.server_key,
+        config.limits().to_limits(),
+    );
     #[cfg(feature = "insecure-plain")]
     let setup = if config.insecure_plain {
         setup.insecure_plain()
@@ -114,7 +126,7 @@ async fn handshake<L: Link>(
                 setup.decide(auth.on_credentials(&peer_key, &payload).await)
             }
             Ok(ServerNext::Done(done)) => {
-                return Ok((done.peer_key, done.payload, done.tx, done.rx));
+                return Ok(done);
             }
             Err(error) => Err(error),
         };

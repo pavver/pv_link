@@ -2,7 +2,7 @@
 
 use super::{CloseInfo, ConnectionId, ConnectionLimits, RxCipher, TxCipher};
 use crate::error::TransportError;
-use crate::frame::{ChunkKind, CloseReason, Message, Priority};
+use crate::frame::{ChunkKind, CloseReason, Limits, Message, Priority};
 use crate::link::{Link, LinkMessage};
 use crate::runtime::{Clock, Duration, sleep_until, spawn_detached, timeout};
 use futures_util::{SinkExt, StreamExt};
@@ -35,10 +35,16 @@ pub(crate) struct Core {
 }
 
 impl Core {
-    fn new(tx: TxCipher, rx: RxCipher, limits: ConnectionLimits, id: ConnectionId) -> Self {
+    fn new(
+        tx: TxCipher,
+        rx: RxCipher,
+        limits: ConnectionLimits,
+        peer_limits: Limits,
+        id: ConnectionId,
+    ) -> Self {
         let (rtt, _) = watch::channel(None);
         let clock = Clock::start();
-        let session = Session::new(tx, rx, limits.to_session_config(), clock.now());
+        let session = Session::new(tx, rx, limits.to_session_config(), peer_limits, clock.now());
         Self {
             id,
             session: Mutex::new(session),
@@ -58,9 +64,10 @@ impl Core {
         tx: TxCipher,
         rx: RxCipher,
         limits: ConnectionLimits,
+        peer_limits: Limits,
         id: ConnectionId,
     ) -> (Arc<Core>, mpsc::Receiver<Inbound>) {
-        let core = Arc::new(Self::new(tx, rx, limits, id));
+        let core = Arc::new(Self::new(tx, rx, limits, peer_limits, id));
         let (inbound_tx, inbound_rx) = mpsc::channel(limits.incoming_capacity.max(1));
         let (sink, stream) = link.split();
         spawn_detached(writer(Arc::clone(&core), sink));
@@ -430,12 +437,14 @@ mod tests {
             TxCipher::Noise(tx),
             RxCipher::Noise(rx),
             limits,
+            limits.to_limits(),
             ConnectionId::next(),
         ));
         let peer = Session::new(
             TxCipher::Noise(peer_tx),
             RxCipher::Noise(peer_rx),
             limits.to_session_config(),
+            limits.to_limits(),
             core.clock.now(),
         );
         Ok((core, peer))

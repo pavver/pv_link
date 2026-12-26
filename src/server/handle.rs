@@ -61,9 +61,15 @@ impl ConnectionHandle {
     /// Send one element of a streamed response to request `id`.
     pub async fn stream_item(&self, id: u32, payload: Vec<u8>) -> Result<(), TransportError> {
         let priority = self.request_priority(id);
-        self.core
+        let res = self
+            .core
             .send(ChunkKind::StreamItem, priority, id, payload)
-            .await
+            .await;
+        if let Err(TransportError::MessageTooLarge { .. }) = res {
+            self.inflight.lock().remove(&id);
+            self.send_error(id, ErrorCode::MessageTooLarge).await;
+        }
+        res
     }
 
     /// Finish the stream of request `id`; `error` is an opaque non-empty error payload.

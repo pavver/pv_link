@@ -4,13 +4,13 @@ use super::config::ClientConfig;
 use super::profile::{Endpoint, EndpointKind};
 use crate::auth::ClientAuth;
 use crate::connection::setup::{abandon, receive};
-use crate::connection::{ConnectionId, Core, Inbound, RxCipher, TxCipher};
+use crate::connection::{ConnectionId, Core, Inbound};
 use crate::crypto::{Keypair, PublicKey};
 use crate::error::TransportError;
 use crate::link::{self, Link};
 use crate::runtime::timeout;
 use futures_util::SinkExt;
-use pv_link_core::setup::{ClientNext, ClientSetup, SetupError};
+use pv_link_core::setup::{ClientNext, ClientSetup, Established, SetupError};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -63,13 +63,20 @@ pub(crate) async fn dial(
     )
     .await;
     let error = match result {
-        Ok(Ok((server_key, auth_payload, tx, rx))) => {
-            let (core, inbound) = Core::start(link, tx, rx, config.limits(), ConnectionId::next());
+        Ok(Ok(done)) => {
+            let (core, inbound) = Core::start(
+                link,
+                done.tx,
+                done.rx,
+                config.limits(),
+                done.peer_limits,
+                ConnectionId::next(),
+            );
             return Ok(Dialed {
                 core,
                 inbound,
-                server_key,
-                auth_payload,
+                server_key: done.peer_key,
+                auth_payload: done.payload,
             });
         }
         Ok(Err(e)) => e,
@@ -104,14 +111,14 @@ async fn handshake<L: Link>(
     device: &Keypair,
     config: &ClientConfig,
     auth: &dyn ClientAuth,
-) -> Result<(PublicKey, Vec<u8>, TxCipher, RxCipher), DialError> {
+) -> Result<Established, DialError> {
     let name = &config.protocol_name;
     let setup = ClientSetup::new(
         name,
         &config.protocol_version,
         device,
         pinned,
-        config.chunk_size,
+        config.limits().to_limits(),
     );
     #[cfg(feature = "insecure-plain")]
     let setup = if config.insecure_plain {
@@ -131,7 +138,7 @@ async fn handshake<L: Link>(
             Ok(ClientNext::Credentials) => setup.credentials(auth.credentials().await.as_deref()),
             Ok(ClientNext::Done(done)) => {
                 auth.on_accepted(&done.payload).await;
-                return Ok((done.peer_key, done.payload, done.tx, done.rx));
+                return Ok(done);
             }
             Err(error) => Err(error),
         };

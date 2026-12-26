@@ -1,6 +1,6 @@
 //! Client and server configurations refuse the same bad names and limits.
 
-use pv_link::frame::MAX_CHUNK_SIZE;
+use pv_link::frame::{MAX_CHUNK_SIZE, MIN_CHUNK_SIZE};
 use pv_link::{ClientConfig, Keypair, ServerConfig, TransportError};
 
 fn refused(result: Result<(), TransportError>) -> bool {
@@ -34,16 +34,19 @@ fn bad_protocol_names_and_versions_are_refused() -> Result<(), TransportError> {
 fn chunk_size_and_message_limits_are_checked() -> Result<(), TransportError> {
     let mut client = ClientConfig::new("MY_APP", "1")?;
     let mut server = ServerConfig::new("MY_APP", "1", Keypair::generate()?)?;
-    for chunk in [0, MAX_CHUNK_SIZE + 1] {
+    let min_chunk = MIN_CHUNK_SIZE as usize;
+    for chunk in [0, min_chunk - 1, MAX_CHUNK_SIZE + 1] {
         client.chunk_size = chunk;
         server.chunk_size = chunk;
         assert!(refused(client.validate()), "chunk {chunk}");
         assert!(refused(server.validate()), "chunk {chunk}");
     }
-    client.chunk_size = MAX_CHUNK_SIZE;
-    server.chunk_size = MAX_CHUNK_SIZE;
-    assert!(client.validate().is_ok());
-    assert!(server.validate().is_ok());
+    for chunk in [min_chunk, MAX_CHUNK_SIZE] {
+        client.chunk_size = chunk;
+        server.chunk_size = chunk;
+        assert!(client.validate().is_ok(), "chunk {chunk}");
+        assert!(server.validate().is_ok(), "chunk {chunk}");
+    }
 
     client.max_message_size = 0;
     server.max_message_size = 0;

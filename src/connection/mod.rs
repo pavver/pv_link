@@ -8,7 +8,7 @@ pub(crate) use pv_link_core::crypto::{RxCipher, TxCipher};
 pub use pv_link_core::session::CloseInfo;
 
 use crate::error::TransportError;
-use crate::frame::MAX_CHUNK_SIZE;
+use crate::frame::{Limits, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE};
 use crate::runtime::Duration;
 use pv_link_core::session::SessionConfig;
 use serde::{Deserialize, Serialize};
@@ -48,9 +48,10 @@ pub(crate) struct ConnectionLimits {
 impl ConnectionLimits {
     /// Chunks must fit one Noise message and messages must be allowed at all.
     pub(crate) fn validate(&self) -> Result<(), TransportError> {
-        if self.chunk_size == 0 || self.chunk_size > MAX_CHUNK_SIZE {
+        let min_chunk = MIN_CHUNK_SIZE as usize;
+        if self.chunk_size < min_chunk || self.chunk_size > MAX_CHUNK_SIZE {
             return Err(TransportError::InvalidConfig(format!(
-                "chunk_size must be in 1..={MAX_CHUNK_SIZE}"
+                "chunk_size must be in {min_chunk}..={MAX_CHUNK_SIZE}"
             )));
         }
         if self.max_message_size == 0 || self.max_partial_messages == 0 {
@@ -59,6 +60,14 @@ impl ConnectionLimits {
             ));
         }
         Ok(())
+    }
+
+    pub(crate) fn to_limits(self) -> Limits {
+        Limits {
+            max_chunk: u32::try_from(self.chunk_size).unwrap_or(u32::MAX),
+            max_message: u32::try_from(self.max_message_size).unwrap_or(u32::MAX),
+            max_partial: u32::try_from(self.max_partial_messages).unwrap_or(u32::MAX),
+        }
     }
 
     pub(crate) fn to_session_config(self) -> SessionConfig {
