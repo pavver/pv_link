@@ -17,7 +17,7 @@ WebSocket (tokio-tungstenite / gloo-net)
 
 | Where | Status |
 |---|---|
-| Native (tokio): client and server | works |
+| Native (tokio): client and server | works; the client builds for `aarch64-linux-android` (CI) |
 | Browser (wasm, `gloo-net`): client | works |
 | Blocking (`std::net` client / single-thread `Hub` server, feature `blocking`) | works: tested on the host against tokio server and client, checked for `xtensa-esp32s3-espidf` |
 
@@ -31,10 +31,12 @@ WebSocket (tokio-tungstenite / gloo-net)
 - Separate reader and writer tasks; heartbeat with RTT.
 - Symmetric requests, events, streamed responses, streamed request bodies and cancellation in both directions.
 - A server profile with several endpoints, LAN first, seamless switching between them.
+- Each failed connection attempt is reported with its cause (`ConnectionEvent::AttemptFailed`), including the reason a server gives when it closes the WebSocket.
 
 | Feature | Default | Description |
 |---|---|---|
-| `ws` | yes | WebSocket client (native and wasm32); implies `crypto` |
+| `ws` | yes | WebSocket client (native and wasm32); implies `crypto`. Native `wss://` uses its own rustls config with aws-lc-rs and the system's root certificates |
+| `tls-webpki-roots` | no | also trust the Mozilla roots built into the binary; Android needs it, since rustls cannot read its system store |
 | `crypto` | yes | key stores (keys and Noise come from the core) |
 | `server` | no | server side `accept`, native only |
 | `blocking` | no | blocking client (`std::net`) and single-thread pushed-frame `Hub` server (native only, no tokio runtime required); implies `crypto` |

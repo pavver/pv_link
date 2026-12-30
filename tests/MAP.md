@@ -10,3 +10,4 @@ End to end tests of the crate as its users see it.
 - `browser.rs` - the wasm32 client in headless Chromium against `examples/browser_peer.rs`
 - `backoff_tests.rs` - reconnect backoff strategies
 - `config.rs` - client and server configurations refuse the same bad names and limits
+- `attempts.rs` - a refused connection attempt reaches the application with its endpoint and cause

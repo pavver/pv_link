@@ -3,7 +3,7 @@
 use super::Shared;
 use super::dial::{DialError, Dialed, dial};
 use super::profile::{Endpoint, EndpointId};
-use super::state::TransportState;
+use super::state::{ConnectionEvent, TransportState};
 use crate::crypto::{PublicKey, load_or_create_device_key};
 use crate::error::TransportError;
 use crate::runtime::MaybeArc;
@@ -49,6 +49,10 @@ pub(super) async fn run_cycle(
             Ok(dialed) => return Ok((endpoint, dialed)),
             Err(DialError::Transient(e)) => {
                 tracing::debug!(endpoint = %endpoint.id, error = %e, "endpoint failed");
+                shared.conn_events.publish(ConnectionEvent::AttemptFailed {
+                    endpoint: endpoint.id.clone(),
+                    error: e.clone(),
+                });
                 last = e;
             }
             Err(terminal) => return Err(terminal),

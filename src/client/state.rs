@@ -1,11 +1,13 @@
 use super::profile::{EndpointId, EndpointKindTag};
 use crate::connection::ConnectionId;
 use crate::crypto::PublicKey;
+use crate::error::TransportError;
 use crate::frame::CloseReason;
 use crate::runtime::Duration;
 
 /// Client transport state, published through `TransportClient::state()`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TransportState {
     /// No profile set.
     Idle,
@@ -47,6 +49,7 @@ impl TransportState {
 
 /// Connection lifecycle events, published through `TransportClient::connection_events()`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ConnectionEvent {
     /// A new connection became active; the protocol layer should send its session `Hello`.
     Established {
@@ -61,6 +64,12 @@ pub enum ConnectionEvent {
     Lost {
         connection_id: ConnectionId,
         reason: Option<CloseReason>,
+    },
+    /// One attempt to reach `endpoint` failed and the client will try again; `error` says why
+    /// (refused, unreachable, TLS, a server at its connection limit).
+    AttemptFailed {
+        endpoint: EndpointId,
+        error: TransportError,
     },
     /// First connection to a profile without a pinned key (TOFU): store it in the profile.
     ServerKeyLearned {

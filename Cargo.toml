@@ -15,9 +15,12 @@ default = ["ws", "crypto"]
 # Noise XX, device / server keys, fingerprints and key stores.
 crypto = ["dep:zeroize", "dep:parking_lot", "dep:tracing"]
 # WebSocket client (native and wasm32). Device keys are mandatory, so `ws` implies `crypto`.
-ws = ["crypto", "dep:tokio", "dep:tokio-util", "dep:url", "dep:futures-util", "dep:tokio-tungstenite", "dep:gloo-net"]
+ws = ["crypto", "dep:tokio", "dep:tokio-util", "dep:url", "dep:futures-util", "dep:tokio-tungstenite", "dep:rustls", "dep:rustls-native-certs", "dep:gloo-net"]
 # Server side (native only).
 server = ["ws"]
+# Trust the Mozilla roots built into the binary as well as the system's: Android has no system
+# store that rustls can read, so its apps enable this.
+tls-webpki-roots = ["ws", "dep:webpki-roots"]
 # Blocking std::net client (native only, no tokio runtime required); implies `crypto`.
 blocking = ["crypto", "dep:getrandom"]
 # Unencrypted channel for tests only. Never enable in production builds.
@@ -43,6 +46,10 @@ zeroize = { version = "1.9.2", optional = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { version = "1.55.0", features = ["sync", "macros", "time", "rt"], optional = true }
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-native-roots"], optional = true }
+# `wss://` gets its own rustls config with aws-lc-rs, whatever provider the rest of the process enables.
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
+rustls-native-certs = { version = "0.8.5", optional = true }
+webpki-roots = { version = "1.0.12", optional = true }
 getrandom = { version = "0.4", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -87,3 +94,7 @@ required-features = ["server", "blocking"]
 [[test]]
 name = "hub"
 required-features = ["ws", "blocking"]
+
+[[test]]
+name = "attempts"
+required-features = ["ws"]
