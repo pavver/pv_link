@@ -85,5 +85,5 @@ name = "blocking"
 required-features = ["server", "blocking"]
 
 [[test]]
-name = "blocking_server"
+name = "hub"
 required-features = ["ws", "blocking"]

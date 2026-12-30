@@ -2,14 +2,16 @@
 
 mod accept;
 mod conn;
+mod hub;
+mod hub_loop;
 mod io;
-mod link;
 mod pushed;
 mod setup;
 mod url;
 mod ws;
 
-pub use accept::{AuthStep, BlockingAcceptAuth, BlockingServerConfig};
+pub use accept::{AuthStep, BlockingAcceptAuth, HubConfig};
 pub use conn::{BlockingConnection, BlockingResponder};
+pub use hub::{Hub, HubCtx, HubHandle, HubHandler};
 pub use pushed::{FrameFeeder, FrameSink};
 pub use setup::{BlockingAuth, BlockingConfig};

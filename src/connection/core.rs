@@ -125,16 +125,11 @@ impl Core {
         id: u32,
         payload: Vec<u8>,
     ) -> Result<(), TransportError> {
-        let msg = Message {
-            kind,
-            priority,
-            id,
-            payload,
-        };
-        match self.push(msg)? {
-            Push::Queued => Ok(()),
-            Push::Full(_) => Err(TransportError::BufferFull),
-        }
+        let mut session = self.session.lock();
+        super::push_nonblocking(&mut session, kind, priority, id, payload)?;
+        drop(session);
+        self.writer_wake.notify_one();
+        Ok(())
     }
 
     /// Queue a control frame ahead of data (non-blocking).

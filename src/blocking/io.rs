@@ -1,17 +1,19 @@
 //! Dedicated I/O thread and inbound event dispatch for [`BlockingConnection`](super::BlockingConnection).
 
 use super::conn::{BlockingResponder, Shared};
-use super::link::FrameLink;
+use super::ws::WsStream;
 use crate::connection::routing::{
     Incoming, MessageRoute, TooLargeRoute, refusal, route_message, route_too_large,
 };
 use crate::connection::unclaimed;
 use crate::error::TransportError;
 use crate::frame::{ChunkKind, ErrorCode, Message};
+use pv_link_core::ids::Role;
 use pv_link_core::link::LinkMessage;
 use pv_link_core::mux::Push;
 use pv_link_core::session::{Event, Transmit};
 use std::collections::VecDeque;
+use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,10 +24,10 @@ const IO_POLL_TICK: Duration = Duration::from_millis(10);
 /// Bound on queued local error refusals waiting for send-queue room.
 const MAX_DEFERRED_REFUSALS: usize = 64;
 
-pub(super) fn io_loop<L: FrameLink>(shared: Arc<Shared>, mut link: L) {
+pub(super) fn io_loop(shared: Arc<Shared>, mut ws: WsStream<TcpStream>) {
     let mut deferred: VecDeque<Message> = VecDeque::new();
     loop {
-        if !flush_transmits(&shared, &mut link, &mut deferred) {
+        if !flush_transmits(&shared, &mut ws, &mut deferred) {
             break;
         }
         let Some(next) = shared.session.lock().next_timeout() else {
@@ -36,21 +38,21 @@ pub(super) fn io_loop<L: FrameLink>(shared: Arc<Shared>, mut link: L) {
             fire_timeout(&shared);
             continue;
         }
-        if !poll_inbound(&shared, &mut link, wait.min(IO_POLL_TICK), &mut deferred) {
+        if !poll_inbound(&shared, &mut ws, wait.min(IO_POLL_TICK), &mut deferred) {
             break;
         }
     }
-    link.close();
+    ws.close();
     shared.finish();
 }
 
-fn poll_inbound<L: FrameLink>(
+fn poll_inbound(
     shared: &Arc<Shared>,
-    link: &mut L,
+    ws: &mut WsStream<TcpStream>,
     timeout: Duration,
     deferred: &mut VecDeque<Message>,
 ) -> bool {
-    match link.recv(timeout) {
+    match ws.recv(timeout) {
         Ok(Some(msg)) => {
             let events = ingest_message(shared, msg);
             dispatch_events(shared, events, deferred);
@@ -77,9 +79,9 @@ fn ingest_message(shared: &Shared, msg: LinkMessage) -> Vec<Event> {
 
 /// Flush deferred local error frames and all ready `Session::poll_transmit` chunks.
 /// Returns `false` when the loop should exit.
-fn flush_transmits<L: FrameLink>(
+fn flush_transmits(
     shared: &Shared,
-    link: &mut L,
+    ws: &mut WsStream<TcpStream>,
     deferred: &mut VecDeque<Message>,
 ) -> bool {
     loop {
@@ -91,7 +93,7 @@ fn flush_transmits<L: FrameLink>(
         };
         match tx {
             Ok(Some(item)) => {
-                if !send_transmit(shared, link, item) {
+                if !send_transmit(shared, ws, item) {
                     return false;
                 }
             }
@@ -104,20 +106,20 @@ fn flush_transmits<L: FrameLink>(
     }
 }
 
-fn send_transmit<L: FrameLink>(shared: &Shared, link: &mut L, item: Transmit) -> bool {
+fn send_transmit(shared: &Shared, ws: &mut WsStream<TcpStream>, item: Transmit) -> bool {
     match item {
         Transmit::Chunk { bytes, freed } => {
             if freed {
                 shared.space.notify_all();
             }
-            if let Err(e) = link.send(LinkMessage::Binary(bytes)) {
+            if let Err(e) = ws.send_message(&LinkMessage::Binary(bytes)) {
                 tracing::debug!(connection = %shared.id, error = %e, "blocking link write failed");
                 return false;
             }
             true
         }
         Transmit::Last(bytes) => {
-            if let Err(e) = link.send(LinkMessage::Binary(bytes)) {
+            if let Err(e) = ws.send_message(&LinkMessage::Binary(bytes)) {
                 tracing::debug!(connection = %shared.id, error = %e, "failed to send close");
             }
             false
@@ -127,6 +129,15 @@ fn send_transmit<L: FrameLink>(shared: &Shared, link: &mut L, item: Transmit) ->
 
 fn flush_deferred(shared: &Shared, deferred: &mut VecDeque<Message>) {
     let mut session = shared.session.lock();
+    flush_deferred_into(&mut session, shared.id, deferred);
+}
+
+/// Push deferred local refusal frames into `session` until empty or full.
+pub(super) fn flush_deferred_into(
+    session: &mut pv_link_core::session::Session,
+    id: crate::connection::ConnectionId,
+    deferred: &mut VecDeque<Message>,
+) {
     while let Some(msg) = deferred.pop_front() {
         match session.push(msg) {
             Ok(Push::Queued) => {}
@@ -135,7 +146,7 @@ fn flush_deferred(shared: &Shared, deferred: &mut VecDeque<Message>) {
                 break;
             }
             Err(e) => {
-                tracing::debug!(connection = %shared.id, error = %e, "dropping deferred refusals");
+                tracing::debug!(connection = %id, error = %e, "dropping deferred refusals");
                 deferred.clear();
                 break;
             }
@@ -145,10 +156,19 @@ fn flush_deferred(shared: &Shared, deferred: &mut VecDeque<Message>) {
 
 fn fire_timeout(shared: &Shared) {
     let mut session = shared.session.lock();
-    session.on_timeout(shared.clock.now());
+    fire_session_timeout(&mut session, shared.id, shared.clock.now());
+}
+
+/// Fire any elapsed session deadline and trace-log a timeout close.
+pub(super) fn fire_session_timeout(
+    session: &mut pv_link_core::session::Session,
+    id: crate::connection::ConnectionId,
+    now: pv_link_core::Timestamp,
+) {
+    session.on_timeout(now);
     while let Some(event) = session.poll_event() {
         if let Event::Closed(Some(info)) = event {
-            tracing::debug!(connection = %shared.id, ?info, "session closed on timeout");
+            tracing::debug!(connection = %id, ?info, "session closed on timeout");
         }
     }
 }
@@ -180,7 +200,7 @@ fn dispatch_message(
         id,
         payload,
     } = msg;
-    match route_message(kind, id, shared.role) {
+    match route_message(kind, id, Role::Dialer) {
         MessageRoute::Event => {
             deliver_non_request(
                 shared,
@@ -250,7 +270,7 @@ fn deliver_answer(shared: &Shared, kind: ChunkKind, id: u32, payload: Vec<u8>) {
 }
 
 fn dispatch_too_large(shared: &Shared, kind: ChunkKind, id: u32, deferred: &mut VecDeque<Message>) {
-    match route_too_large(kind, id, shared.role) {
+    match route_too_large(kind, id, Role::Dialer) {
         TooLargeRoute::FailAndCancel => {
             if let Some(tx) = shared.take_pending(id) {
                 shared.send_control(ChunkKind::Cancel, id, &[]);
@@ -302,14 +322,25 @@ fn try_deliver_incoming(shared: &Shared, item: Incoming, responder: &BlockingRes
 
 fn queue_refusal(shared: &Shared, id: u32, code: ErrorCode, deferred: &mut VecDeque<Message>) {
     let priority = shared.take_priority(id);
+    queue_refusal_msg(shared.id, id, priority, code, deferred);
+}
+
+/// Queue a local `Error` refusal frame onto `deferred`, bounded by `MAX_DEFERRED_REFUSALS`.
+pub(super) fn queue_refusal_msg(
+    conn_id: crate::connection::ConnectionId,
+    req_id: u32,
+    priority: crate::frame::Priority,
+    code: ErrorCode,
+    deferred: &mut VecDeque<Message>,
+) {
     if deferred.len() >= MAX_DEFERRED_REFUSALS {
-        tracing::debug!(connection = %shared.id, id, ?code, "deferred refusal queue full");
+        tracing::debug!(connection = %conn_id, id = req_id, ?code, "deferred refusal queue full");
         return;
     }
     deferred.push_back(Message {
         kind: ChunkKind::Error,
         priority,
-        id,
+        id: req_id,
         payload: vec![code as u8],
     });
 }
@@ -320,7 +351,6 @@ mod tests {
     use crate::blocking::conn::BlockingClock;
     use crate::connection::{ConnectionId, ConnectionLimits, test_cipher_pair};
     use crate::frame::Priority;
-    use pv_link_core::ids::Role;
     use pv_link_core::session::Session;
     use std::sync::mpsc;
 
@@ -360,7 +390,6 @@ mod tests {
         );
         let shared = Shared::new(
             ConnectionId::next(),
-            Role::Dialer,
             local,
             clock,
             local_limits.max_message_size,

@@ -49,13 +49,37 @@ impl WsStream<TcpStream> {
         Self::connect_stream(tcp, url)
     }
 
-    pub(crate) fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<(), TransportError> {
+    /// Wait up to `timeout` for the next message; returns `Ok(None)` on timeout.
+    pub(super) fn recv(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<LinkMessage>, TransportError> {
+        if timeout.is_zero() {
+            return Ok(None);
+        }
+        self.set_read_timeout(Some(timeout))?;
+        match self.read_step()? {
+            WsRead::Message(msg) => Ok(Some(msg)),
+            WsRead::Timeout => Ok(None),
+            WsRead::Closed => Err(TransportError::ConnectionLost),
+        }
+    }
+
+    /// Close the WebSocket and shut down the underlying TCP socket; best-effort.
+    pub(super) fn close(&mut self) {
+        if let Err(e) = self.send_close() {
+            tracing::debug!(error = %e, "failed to send ws close");
+        }
+        self.shutdown();
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<(), TransportError> {
         self.stream
             .set_read_timeout(timeout)
             .map_err(|e| TransportError::ConnectionFailed(e.to_string()))
     }
 
-    pub(crate) fn shutdown(&self) {
+    fn shutdown(&self) {
         if let Err(e) = self.stream.shutdown(Shutdown::Both) {
             tracing::debug!(error = %e, "tcp shutdown");
         }
@@ -147,7 +171,7 @@ impl<S: Read + Write> WsStream<S> {
         }
     }
 
-    pub(crate) fn send_close(&mut self) -> Result<(), TransportError> {
+    fn send_close(&mut self) -> Result<(), TransportError> {
         self.send_frame(OP_CLOSE, &[])
     }
 

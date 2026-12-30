@@ -1,19 +1,12 @@
-//! Server configuration, synchronous auth hook, and blocking `ServerSetup` driver.
+//! Hub configuration, synchronous auth hook, and step-driven `ServerSetup` state machine.
 
-use super::conn::{BlockingConnection, build_shared, connection_thread};
-use super::io::io_loop;
-use super::link::{FrameLink, drive_until};
-use super::pushed::{FrameFeeder, FrameSink, pushed_pair};
+use super::pushed::{FramePop, FrameSink, HubInboxState, send_sink_message};
 use crate::auth::{AcceptAll, AuthDecision, NoAuth};
 use crate::connection::setup::{finish_server_step, validate_protocol};
-use crate::connection::{ConnectionId, ConnectionLimits, unclaimed};
+use crate::connection::{ConnectionId, ConnectionLimits};
 use crate::crypto::{Keypair, PublicKey};
 use crate::error::TransportError;
-use parking_lot::Mutex;
-use pv_link_core::ids::Role;
 use pv_link_core::setup::{Established, ServerNext, ServerSetup};
-use std::sync::{Arc, mpsc};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Which authentication message the client sent during blocking server setup.
@@ -25,8 +18,10 @@ pub enum AuthStep {
     Credentials,
 }
 
-/// Synchronous server-side authentication hook for
-/// [`BlockingConnection::accept`](super::BlockingConnection::accept).
+/// Synchronous server-side authentication hook for [`Hub`](super::Hub).
+///
+/// Runs on the single [`Hub`](super::Hub) thread and must not block: a slow or blocking
+/// implementation stalls handshakes and every active connection on the hub.
 pub trait BlockingAcceptAuth: Send {
     /// Decide whether to accept, challenge for credentials, or reject the connecting client.
     fn authenticate(
@@ -63,9 +58,9 @@ impl BlockingAcceptAuth for AcceptAll {
     }
 }
 
-/// Configuration for [`BlockingConnection::accept`](super::BlockingConnection::accept).
+/// Configuration for [`Hub::start`](super::Hub::start).
 #[derive(Debug, Clone)]
-pub struct BlockingServerConfig {
+pub struct HubConfig {
     /// Expected application protocol name in the version line.
     pub protocol_name: String,
     /// Expected application protocol version in the version line.
@@ -74,39 +69,51 @@ pub struct BlockingServerConfig {
     pub server_key: Keypair,
     /// Framing, queue, flow-control and heartbeat limits.
     pub limits: ConnectionLimits,
-    /// Version exchange + Noise XX + authentication + settings timeout.
+    /// Version exchange + Noise XX + authentication + settings timeout, counted from when a
+    /// connection's handshake turn starts.
     pub handshake_timeout: Duration,
-    /// Capacity of the bounded frame queue fed by [`FrameFeeder`](super::FrameFeeder).
+    /// Maximum total connections held by the hub (established + active handshake + waiting).
+    pub max_connections: usize,
+    /// Maximum connections waiting in line behind the one active handshake.
+    pub max_waiting_handshakes: usize,
+    /// Capacity of each connection's bounded frame queue fed by [`FrameFeeder`](super::FrameFeeder).
     pub incoming_frame_capacity: usize,
-    /// Stack size of the connection's thread in bytes; `None` takes the platform default, which on
+    /// Stack size of the hub thread in bytes; `None` takes the platform default, which on
     /// ESP-IDF (3 KiB) is too small for the Noise handshake.
     pub thread_stack: Option<usize>,
 }
 
-impl BlockingServerConfig {
-    /// Create a validated server configuration with default limits and timeouts.
+impl HubConfig {
+    /// Create a validated hub configuration with default limits and timeouts.
     pub fn new(
         protocol_name: impl Into<String>,
         protocol_version: impl Into<String>,
         server_key: Keypair,
     ) -> Result<Self, TransportError> {
         let config = Self {
+            protocol_name: protocol_name.into(),
+            protocol_version: protocol_version.into(),
             server_key,
             limits: ConnectionLimits::default(),
             handshake_timeout: Duration::from_secs(10),
+            max_connections: 4,
+            max_waiting_handshakes: 4,
             incoming_frame_capacity: 64,
             thread_stack: None,
-            protocol_name: protocol_name.into(),
-            protocol_version: protocol_version.into(),
         };
         config.validate()?;
         Ok(config)
     }
 
-    /// Check protocol strings, limits and incoming frame queue capacity.
+    /// Check protocol strings, limits, connection cap and incoming frame queue capacity.
     pub fn validate(&self) -> Result<(), TransportError> {
         validate_protocol(&self.protocol_name, &self.protocol_version)?;
         self.limits.validate()?;
+        if self.max_connections == 0 {
+            return Err(TransportError::InvalidConfig(
+                "max_connections must be positive".into(),
+            ));
+        }
         if self.incoming_frame_capacity == 0 {
             return Err(TransportError::InvalidConfig(
                 "incoming_frame_capacity must be positive".into(),
@@ -116,192 +123,154 @@ impl BlockingServerConfig {
     }
 }
 
-/// Drive `ServerSetup` over any blocking [`FrameLink`] until `Established` or `deadline`.
-pub(crate) fn run_server_setup<L: FrameLink>(
-    link: &mut L,
-    config: &BlockingServerConfig,
-    auth: &mut dyn BlockingAcceptAuth,
-    deadline: Instant,
-) -> Result<Established, TransportError> {
-    let mut setup = ServerSetup::new(
-        &config.protocol_name,
-        &config.protocol_version,
-        &config.server_key,
-        config.limits.to_limits(),
-    );
-    let mut peer = None;
-    drive_until(deadline, |remaining| {
-        drive_server_step(link, &mut setup, auth, &mut peer, remaining)
-    })
+/// Outcome of advancing [`ActiveHandshake`] without blocking.
+pub(super) enum HandshakeProgress {
+    /// Handshake needs another frame from the peer before continuing.
+    Waiting,
+    /// Handshake succeeded; caller takes the established channel.
+    Done(Established),
+    /// Handshake failed or timed out.
+    Failed(TransportError),
 }
 
-fn drive_server_step<L: FrameLink>(
-    link: &mut L,
-    setup: &mut ServerSetup<'_>,
-    auth: &mut dyn BlockingAcceptAuth,
-    peer: &mut Option<PublicKey>,
-    remaining: Duration,
-) -> Result<Option<Established>, TransportError> {
-    let step = match setup.next_step() {
-        Ok(ServerNext::Send(msg)) => {
-            link.send(msg)?;
-            return Ok(None);
-        }
-        Ok(ServerNext::Receive) => {
-            return receive_server_step(link, setup, *peer, remaining).map(|()| None);
-        }
-        Ok(ServerNext::Hello { peer_key, payload }) => {
-            *peer = Some(peer_key);
-            setup.decide(auth.authenticate(&peer_key, AuthStep::Hello, &payload))
-        }
-        Ok(ServerNext::Credentials { peer_key, payload }) => {
-            setup.decide(auth.authenticate(&peer_key, AuthStep::Credentials, &payload))
-        }
-        Ok(ServerNext::Done(done)) => return Ok(Some(done)),
-        Err(error) => Err(error),
-    };
-    finish_server_step(step, *peer).map(|()| None)
-}
-
-fn receive_server_step<L: FrameLink>(
-    link: &mut L,
-    setup: &mut ServerSetup<'_>,
+/// One in-flight `ServerSetup` driven non-blockingly by the hub loop.
+pub(super) struct ActiveHandshake<'k> {
+    pub(super) id: ConnectionId,
+    pub(super) sink: Box<dyn FrameSink>,
+    setup: ServerSetup<'k>,
     peer: Option<PublicKey>,
-    remaining: Duration,
-) -> Result<(), TransportError> {
-    match link.recv(remaining)? {
-        Some(msg) => finish_server_step(setup.on_message(msg), peer),
-        None => Ok(()),
-    }
+    pub(super) deadline: Instant,
 }
 
-impl BlockingConnection {
-    /// Accept a peer whose WebSocket frames are pushed from outside (e.g. ESP-IDF `httpd`).
-    ///
-    /// Returns immediately with a [`FrameFeeder`] for the WebSocket callback and a one-shot
-    /// receiver that yields the established [`BlockingConnection`] (or the setup error).
-    /// Handshake and session I/O run on a single background thread as `Role::Acceptor`.
-    pub fn accept(
+impl<'k> ActiveHandshake<'k> {
+    pub(super) fn new(
+        id: ConnectionId,
         sink: Box<dyn FrameSink>,
-        config: BlockingServerConfig,
-        mut auth: impl BlockingAcceptAuth + 'static,
-    ) -> Result<(FrameFeeder, mpsc::Receiver<Result<Self, TransportError>>), TransportError> {
-        config.validate()?;
-        let id = ConnectionId::next();
-        let (feeder, mut link) = pushed_pair(sink, config.incoming_frame_capacity);
-        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-        let (handle_tx, handle_rx) = mpsc::sync_channel::<JoinHandle<()>>(1);
-        let handle = connection_thread(id, config.thread_stack)
-            .spawn(move || {
-                let deadline = Instant::now() + config.handshake_timeout;
-                let done = match run_server_setup(&mut link, &config, &mut auth, deadline) {
-                    Ok(done) => done,
-                    Err(err) => {
-                        link.close();
-                        unclaimed(ready_tx.send(Err(err)), "blocking accept error");
-                        return;
-                    }
-                };
-                let io_handle = match handle_rx.recv() {
-                    Ok(h) => Some(h),
-                    Err(e) => {
-                        tracing::debug!(connection = %id, error = %e, "missing io thread handle");
-                        None
-                    }
-                };
-                let (shared, peer_key, auth_payload) =
-                    build_shared(id, Role::Acceptor, done, config.limits);
-                let io_shared = Arc::clone(&shared);
-                let conn = Self {
-                    shared,
-                    peer_key,
-                    auth_payload,
-                    io_thread: Mutex::new(io_handle),
-                };
-                if ready_tx.send(Ok(conn)).is_err() {
-                    link.close();
-                    io_shared.finish();
-                    return;
-                }
-                io_loop(io_shared, link);
-            })
-            .map_err(|e| TransportError::ConnectionFailed(format!("spawn accept thread: {e}")))?;
-        unclaimed(handle_tx.send(handle), "accept io thread handle");
-        Ok((feeder, ready_rx))
+        config: &'k HubConfig,
+        deadline: Instant,
+    ) -> Self {
+        let setup = ServerSetup::new(
+            &config.protocol_name,
+            &config.protocol_version,
+            &config.server_key,
+            config.limits.to_limits(),
+        );
+        Self {
+            id,
+            sink,
+            setup,
+            peer: None,
+            deadline,
+        }
+    }
+
+    /// Drive `ServerSetup` until it finishes, fails, or needs a frame not yet queued.
+    pub(super) fn advance(
+        &mut self,
+        inbox: &HubInboxState,
+        auth: &mut dyn BlockingAcceptAuth,
+        now: Instant,
+    ) -> HandshakeProgress {
+        loop {
+            match self.step_once(inbox, auth, now) {
+                Ok(Some(progress)) => return progress,
+                Ok(None) => {}
+                Err(err) => return HandshakeProgress::Failed(err),
+            }
+        }
+    }
+
+    fn step_once(
+        &mut self,
+        inbox: &HubInboxState,
+        auth: &mut dyn BlockingAcceptAuth,
+        now: Instant,
+    ) -> Result<Option<HandshakeProgress>, TransportError> {
+        let step = match self.setup.next_step() {
+            Ok(ServerNext::Send(msg)) => {
+                send_sink_message(&*self.sink, msg)?;
+                return Ok(None);
+            }
+            Ok(ServerNext::Receive) => return self.receive_step(inbox, now),
+            Ok(ServerNext::Hello { peer_key, payload }) => {
+                self.peer = Some(peer_key);
+                self.setup
+                    .decide(auth.authenticate(&peer_key, AuthStep::Hello, &payload))
+            }
+            Ok(ServerNext::Credentials { peer_key, payload }) => self
+                .setup
+                .decide(auth.authenticate(&peer_key, AuthStep::Credentials, &payload)),
+            Ok(ServerNext::Done(done)) => return Ok(Some(HandshakeProgress::Done(done))),
+            Err(error) => Err(error),
+        };
+        finish_server_step(step, self.peer).map(|()| None)
+    }
+
+    fn receive_step(
+        &mut self,
+        inbox: &HubInboxState,
+        now: Instant,
+    ) -> Result<Option<HandshakeProgress>, TransportError> {
+        match inbox.pop_frame(self.id) {
+            FramePop::Frame(msg) => {
+                finish_server_step(self.setup.on_message(msg), self.peer)?;
+                Ok(None)
+            }
+            FramePop::Disconnected => Err(TransportError::ConnectionLost),
+            FramePop::Empty if now >= self.deadline => Err(TransportError::HandshakeFailed(
+                "handshake timed out".into(),
+            )),
+            FramePop::Empty => Ok(Some(HandshakeProgress::Waiting)),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blocking::pushed::{FrameFeeder, FrameSink, pushed_pair};
-    use crate::blocking::setup::{BlockingAuth, BlockingConfig, run_setup};
-    use std::thread;
+    use crate::blocking::pushed::{FrameFeeder, WaitingConn};
+    use parking_lot::Mutex;
+    use pv_link_core::link::LinkMessage;
+    use pv_link_core::setup::{ClientNext, ClientSetup};
+    use std::collections::VecDeque;
+    use std::sync::Arc;
 
-    /// Connect two `PushedLink` ends in memory so `run_setup` and `run_server_setup` talk directly.
-    fn link_pair() -> (
-        crate::blocking::pushed::PushedLink,
-        crate::blocking::pushed::PushedLink,
-    ) {
-        let (a_sink_tx, a_sink_rx) = std::sync::mpsc::sync_channel::<FrameFeeder>(1);
-        let (b_sink_tx, b_sink_rx) = std::sync::mpsc::sync_channel::<FrameFeeder>(1);
-        struct DeferredSink {
-            peer: parking_lot::Mutex<Option<FrameFeeder>>,
-            rx: parking_lot::Mutex<std::sync::mpsc::Receiver<FrameFeeder>>,
+    struct VecSink {
+        out: Arc<Mutex<VecDeque<LinkMessage>>>,
+    }
+
+    impl FrameSink for VecSink {
+        fn send_binary(&self, bytes: &[u8]) -> std::io::Result<()> {
+            self.out
+                .lock()
+                .push_back(LinkMessage::Binary(bytes.to_vec()));
+            Ok(())
         }
-        impl DeferredSink {
-            fn with_peer<T>(&self, f: impl FnOnce(&FrameFeeder) -> T) -> std::io::Result<T> {
-                let mut guard = self.peer.lock();
-                if guard.is_none() {
-                    let feeder =
-                        self.rx.lock().recv().map_err(|_| {
-                            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "init")
-                        })?;
-                    *guard = Some(feeder);
-                }
-                Ok(f(guard.as_ref().expect("initialized above")))
-            }
+
+        fn send_text(&self, text: &str) -> std::io::Result<()> {
+            self.out
+                .lock()
+                .push_back(LinkMessage::Text(text.to_string()));
+            Ok(())
         }
-        impl FrameSink for DeferredSink {
-            fn send_binary(&self, bytes: &[u8]) -> std::io::Result<()> {
-                self.with_peer(|p| p.feed(bytes.to_vec()))?
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e.to_string()))
-            }
-            fn send_text(&self, text: &str) -> std::io::Result<()> {
-                self.with_peer(|p| p.feed_text(text.to_string()))?
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e.to_string()))
-            }
-            fn close(&self) {
-                if let Ok(()) = self.with_peer(|p| p.disconnected()) {}
-            }
-        }
-        let (a_feeder, a_link) = pushed_pair(
-            Box::new(DeferredSink {
-                peer: parking_lot::Mutex::new(None),
-                rx: parking_lot::Mutex::new(a_sink_rx),
-            }),
-            16,
-        );
-        let (b_feeder, b_link) = pushed_pair(
-            Box::new(DeferredSink {
-                peer: parking_lot::Mutex::new(None),
-                rx: parking_lot::Mutex::new(b_sink_rx),
-            }),
-            16,
-        );
-        a_sink_tx.send(b_feeder).expect("wire a->b");
-        b_sink_tx.send(a_feeder).expect("wire b->a");
-        (a_link, b_link)
+
+        fn close(&self) {}
     }
 
     #[test]
-    fn server_config_validates_protocol_limits_and_queue_capacity() -> Result<(), TransportError> {
+    fn hub_config_validates_protocol_limits_and_capacities() -> Result<(), TransportError> {
         let key = Keypair::generate()?;
         assert!(matches!(
-            BlockingServerConfig::new("BAD NAME", "1", key.clone()),
+            HubConfig::new("BAD NAME", "1", key.clone()),
             Err(TransportError::InvalidConfig(_))
         ));
-        let mut cfg = BlockingServerConfig::new("APP", "1", key)?;
+        let mut cfg = HubConfig::new("APP", "1", key)?;
+        cfg.max_connections = 0;
+        assert!(matches!(
+            cfg.validate(),
+            Err(TransportError::InvalidConfig(_))
+        ));
+        cfg.max_connections = 2;
         cfg.incoming_frame_capacity = 0;
         assert!(matches!(
             cfg.validate(),
@@ -311,7 +280,7 @@ mod tests {
     }
 
     #[test]
-    fn server_setup_supports_credentials_challenge_and_timeout() -> Result<(), TransportError> {
+    fn active_handshake_supports_credentials_challenge_and_timeout() -> Result<(), TransportError> {
         struct RequirePin;
         impl BlockingAcceptAuth for RequirePin {
             fn authenticate(
@@ -332,60 +301,75 @@ mod tests {
             }
         }
 
-        struct PinClient;
-        impl BlockingAuth for PinClient {
-            fn credentials(&mut self) -> Option<Vec<u8>> {
-                Some(b"secret".to_vec())
+        let server_key = Keypair::generate()?;
+        let client_key = Keypair::generate()?;
+        let cfg = HubConfig::new("APP", "1", server_key.clone())?;
+        let inbox = HubInboxState::new(4, 2, 16);
+        let to_client = Arc::new(Mutex::new(VecDeque::new()));
+        let feeder: FrameFeeder = inbox.accept(Box::new(VecSink {
+            out: Arc::clone(&to_client),
+        }))?;
+        let mut accepted = VecDeque::<WaitingConn>::new();
+        inbox.drain_accepted(&mut accepted);
+        let waiting = accepted.pop_front().expect("accepted");
+
+        let mut server = ActiveHandshake::new(
+            waiting.id,
+            waiting.sink,
+            &cfg,
+            Instant::now() + Duration::from_secs(5),
+        );
+        let mut client = ClientSetup::new(
+            "APP",
+            "1",
+            &client_key,
+            Some(server_key.public),
+            cfg.limits.to_limits(),
+        );
+        let mut auth = RequirePin;
+        let mut client_done = None;
+        let mut server_done = None;
+
+        while client_done.is_none() || server_done.is_none() {
+            if client_done.is_none() {
+                match client.next_step().expect("client step") {
+                    ClientNext::Send(LinkMessage::Text(t)) => feeder.feed_text(t)?,
+                    ClientNext::Send(LinkMessage::Binary(b)) => feeder.feed(b)?,
+                    ClientNext::Receive => {
+                        if let Some(msg) = to_client.lock().pop_front() {
+                            client.on_message(msg).expect("client on_message");
+                        }
+                    }
+                    ClientNext::Hello => client.hello(&[]).expect("client hello"),
+                    ClientNext::Credentials => {
+                        client.credentials(Some(b"secret")).expect("client creds")
+                    }
+                    ClientNext::Done(est) => client_done = Some(est),
+                }
+            }
+            if server_done.is_none() {
+                match server.advance(&inbox, &mut auth, Instant::now()) {
+                    HandshakeProgress::Waiting => {}
+                    HandshakeProgress::Done(est) => server_done = Some(est),
+                    HandshakeProgress::Failed(e) => return Err(e),
+                }
             }
         }
 
-        let server_key = Keypair::generate()?;
-        let client_key = Keypair::generate()?;
-        let server_cfg = BlockingServerConfig::new("APP", "1", server_key.clone())?;
-        let mut client_cfg = BlockingConfig::new("ws://127.0.0.1:80/ws", "APP", "1")?;
-        client_cfg.pinned_server_key = Some(server_key.public);
+        assert_eq!(client_done.expect("client").payload, b"welcome");
+        assert_eq!(server_done.expect("server").peer_key, client_key.public);
 
-        let (mut client_link, mut server_link) = link_pair();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let server_thread = thread::spawn(move || {
-            let mut auth = RequirePin;
-            run_server_setup(&mut server_link, &server_cfg, &mut auth, deadline)
-        });
-
-        let mut client_auth = PinClient;
-        let client_done = run_setup(
-            &mut client_link,
-            &client_key,
-            &client_cfg,
-            &mut client_auth,
-            deadline,
-        )?;
-        let server_done = server_thread.join().expect("server setup")?;
-
-        assert_eq!(client_done.payload, b"welcome");
-        assert_eq!(server_done.peer_key, client_key.public);
-
-        // Silent link times out cleanly.
-        let (_feeder, mut silent_link) = pushed_pair(Box::new(DummySink), 1);
-        let cfg = BlockingServerConfig::new("APP", "1", server_key)?;
-        let res = run_server_setup(
-            &mut silent_link,
-            &cfg,
-            &mut NoAuth,
-            Instant::now() + Duration::from_millis(20),
-        );
-        assert!(matches!(res, Err(TransportError::HandshakeFailed(_))));
+        // Silent handshake past its deadline fails with HandshakeFailed.
+        let silent_out = Arc::new(Mutex::new(VecDeque::new()));
+        let _silent_feeder = inbox.accept(Box::new(VecSink { out: silent_out }))?;
+        inbox.drain_accepted(&mut accepted);
+        let w = accepted.pop_front().expect("silent");
+        let past = Instant::now() - Duration::from_millis(1);
+        let mut silent = ActiveHandshake::new(w.id, w.sink, &cfg, past);
+        assert!(matches!(
+            silent.advance(&inbox, &mut NoAuth, Instant::now()),
+            HandshakeProgress::Failed(TransportError::HandshakeFailed(_))
+        ));
         Ok(())
-    }
-
-    struct DummySink;
-    impl FrameSink for DummySink {
-        fn send_binary(&self, _bytes: &[u8]) -> std::io::Result<()> {
-            Ok(())
-        }
-        fn send_text(&self, _text: &str) -> std::io::Result<()> {
-            Ok(())
-        }
-        fn close(&self) {}
     }
 }

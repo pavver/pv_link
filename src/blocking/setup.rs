@@ -1,6 +1,5 @@
 //! Configuration, synchronous authentication hook, and blocking client setup loop.
 
-use super::link::{FrameLink, drive_until};
 use super::url::parse_ws_url;
 use super::ws::WsStream;
 use crate::connection::ConnectionLimits;
@@ -120,9 +119,9 @@ pub(crate) fn dial_and_setup(
     }
 }
 
-/// Drive `ClientSetup` over any blocking [`FrameLink`] until `Established` or `deadline`.
-pub(crate) fn run_setup<L: FrameLink>(
-    link: &mut L,
+/// Drive `ClientSetup` over `ws` until `Established` or `deadline`.
+fn run_setup(
+    ws: &mut WsStream<TcpStream>,
     device: &Keypair,
     config: &BlockingConfig,
     auth: &mut dyn BlockingAuth,
@@ -136,23 +135,40 @@ pub(crate) fn run_setup<L: FrameLink>(
         config.limits.to_limits(),
     );
     drive_until(deadline, |remaining| {
-        drive_setup_step(link, &mut setup, auth, remaining)
+        drive_setup_step(ws, &mut setup, auth, remaining)
     })
 }
 
-fn drive_setup_step<L: FrameLink>(
-    link: &mut L,
+fn drive_until<T>(
+    deadline: Instant,
+    mut step: impl FnMut(Duration) -> Result<Option<T>, TransportError>,
+) -> Result<T, TransportError> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(TransportError::HandshakeFailed(
+                "handshake timed out".into(),
+            ));
+        }
+        if let Some(done) = step(remaining)? {
+            return Ok(done);
+        }
+    }
+}
+
+fn drive_setup_step(
+    ws: &mut WsStream<TcpStream>,
     setup: &mut ClientSetup,
     auth: &mut dyn BlockingAuth,
     remaining: Duration,
 ) -> Result<Option<Established>, TransportError> {
     let step = match setup.next_step() {
         Ok(ClientNext::Send(msg)) => {
-            link.send(msg)?;
+            ws.send_message(&msg)?;
             return Ok(None);
         }
         Ok(ClientNext::Receive) => {
-            return receive_setup_step(link, setup, auth, remaining).map(|()| None);
+            return receive_setup_step(ws, setup, auth, remaining).map(|()| None);
         }
         Ok(ClientNext::Hello) => setup.hello(&auth.hello()),
         Ok(ClientNext::Credentials) => setup.credentials(auth.credentials().as_deref()),
@@ -165,13 +181,13 @@ fn drive_setup_step<L: FrameLink>(
     finish_setup_step(step, auth).map(|()| None)
 }
 
-fn receive_setup_step<L: FrameLink>(
-    link: &mut L,
+fn receive_setup_step(
+    ws: &mut WsStream<TcpStream>,
     setup: &mut ClientSetup,
     auth: &mut dyn BlockingAuth,
     remaining: Duration,
 ) -> Result<(), TransportError> {
-    match link.recv(remaining)? {
+    match ws.recv(remaining)? {
         Some(msg) => finish_setup_step(setup.on_message(msg), auth),
         None => Ok(()),
     }

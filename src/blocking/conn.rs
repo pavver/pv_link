@@ -47,7 +47,6 @@ type PendingSender = mpsc::SyncSender<Result<Vec<u8>, TransportError>>;
 
 pub(super) struct Shared {
     pub(super) id: ConnectionId,
-    pub(super) role: Role,
     pub(super) session: Mutex<Session>,
     pub(super) space: Condvar,
     pub(super) clock: BlockingClock,
@@ -61,7 +60,6 @@ pub(super) struct Shared {
 impl Shared {
     pub(super) fn new(
         id: ConnectionId,
-        role: Role,
         session: Session,
         clock: BlockingClock,
         max_message_size: usize,
@@ -69,13 +67,12 @@ impl Shared {
     ) -> Arc<Self> {
         Arc::new(Self {
             id,
-            role,
             session: Mutex::new(session),
             space: Condvar::new(),
             clock,
             max_message_size,
             incoming_capacity: incoming_capacity.max(1),
-            table: Mutex::new(RequestTable::new(role)),
+            table: Mutex::new(RequestTable::new(Role::Dialer)),
             inflight: Mutex::new(HashMap::new()),
             incoming_tx: Mutex::new(None),
         })
@@ -262,14 +259,14 @@ impl BlockingResponder {
     }
 }
 
-/// Blocking `pv_link` connection (client or server) owning one session and its I/O thread.
+/// Blocking client `pv_link` connection owning one session and its I/O thread.
 ///
 /// Dropping the connection initiates a graceful close and joins the I/O thread.
 pub struct BlockingConnection {
-    pub(super) shared: Arc<Shared>,
-    pub(super) peer_key: PublicKey,
-    pub(super) auth_payload: Vec<u8>,
-    pub(super) io_thread: Mutex<Option<JoinHandle<()>>>,
+    shared: Arc<Shared>,
+    peer_key: PublicKey,
+    auth_payload: Vec<u8>,
+    io_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for BlockingConnection {
@@ -281,18 +278,28 @@ impl std::fmt::Debug for BlockingConnection {
     }
 }
 
-/// The builder of a connection's own thread: named after it, with `stack` bytes when given.
-pub(super) fn connection_thread(id: ConnectionId, stack: Option<usize>) -> thread::Builder {
-    let builder = thread::Builder::new().name(format!("pv-link-{id}"));
+/// Thread builder with `name` and optional `stack` size in bytes.
+pub(super) fn named_thread(name: impl Into<String>, stack: Option<usize>) -> thread::Builder {
+    let builder = thread::Builder::new().name(name.into());
     match stack {
         Some(bytes) => builder.stack_size(bytes),
         None => builder,
     }
 }
 
-pub(super) fn build_shared(
+/// Take and join a worker thread outside its mutex, skipping self-join.
+pub(super) fn join_thread(slot: &Mutex<Option<JoinHandle<()>>>, label: &str) {
+    let handle = slot.lock().take();
+    if let Some(handle) = handle
+        && handle.thread().id() != thread::current().id()
+        && handle.join().is_err()
+    {
+        tracing::warn!(thread = label, "blocking thread panicked");
+    }
+}
+
+fn build_shared(
     id: ConnectionId,
-    role: Role,
     done: Established,
     limits: ConnectionLimits,
 ) -> (Arc<Shared>, PublicKey, Vec<u8>) {
@@ -306,7 +313,6 @@ pub(super) fn build_shared(
     );
     let shared = Shared::new(
         id,
-        role,
         session,
         clock,
         limits.max_message_size,
@@ -324,9 +330,9 @@ impl BlockingConnection {
     ) -> Result<Self, TransportError> {
         let (ws, done) = dial_and_setup(&config, keys, &mut auth)?;
         let id = ConnectionId::next();
-        let (shared, peer_key, auth_payload) = build_shared(id, Role::Dialer, done, config.limits);
+        let (shared, peer_key, auth_payload) = build_shared(id, done, config.limits);
         let io_shared = Arc::clone(&shared);
-        let handle = connection_thread(id, config.thread_stack)
+        let handle = named_thread(format!("pv-link-{id}"), config.thread_stack)
             .spawn(move || io_loop(io_shared, ws))
             .map_err(|e| TransportError::ConnectionFailed(format!("spawn io thread: {e}")))?;
         Ok(Self {
@@ -430,12 +436,7 @@ impl BlockingConnection {
             session.close(reason, self.shared.clock.now());
         }
         self.shared.space.notify_all();
-        if let Some(handle) = self.io_thread.lock().take()
-            && handle.thread().id() != thread::current().id()
-            && handle.join().is_err()
-        {
-            tracing::warn!(connection = %self.shared.id, "blocking io thread panicked");
-        }
+        join_thread(&self.io_thread, "io");
     }
 }
 
@@ -472,7 +473,6 @@ mod tests {
         );
         Shared::new(
             ConnectionId::next(),
-            Role::Dialer,
             session,
             clock,
             limits.max_message_size,

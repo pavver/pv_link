@@ -35,6 +35,30 @@ pub(crate) fn unclaimed<E>(handed: Result<(), E>, what: &'static str) {
     }
 }
 
+/// Push a logical message into `session` without blocking, mapping a full queue to `BufferFull`.
+#[cfg(any(
+    feature = "server",
+    all(feature = "blocking", not(target_arch = "wasm32"))
+))]
+pub(crate) fn push_nonblocking(
+    session: &mut pv_link_core::session::Session,
+    kind: crate::frame::ChunkKind,
+    priority: crate::frame::Priority,
+    id: u32,
+    payload: Vec<u8>,
+) -> Result<(), TransportError> {
+    let msg = crate::frame::Message {
+        kind,
+        priority,
+        id,
+        payload,
+    };
+    match session.push(msg)? {
+        pv_link_core::mux::Push::Queued => Ok(()),
+        pv_link_core::mux::Push::Full(_) => Err(TransportError::BufferFull),
+    }
+}
+
 use crate::error::TransportError;
 use crate::frame::{
     DEFAULT_CHUNK_SIZE, DEFAULT_FLOW_WINDOW, DEFAULT_MAX_MESSAGE_SIZE,
