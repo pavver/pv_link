@@ -265,12 +265,12 @@ impl HubInboxState {
 
     pub(super) fn drain_accepted(&self, out: &mut VecDeque<WaitingConn>) {
         let mut inbox = self.inbox.lock();
-        out.extend(inbox.accepted.drain(..));
+        out.append(&mut inbox.accepted);
     }
 
     pub(super) fn drain_commands(&self, out: &mut VecDeque<HubCommand>) {
         let mut inbox = self.inbox.lock();
-        out.extend(inbox.commands.drain(..));
+        out.append(&mut inbox.commands);
     }
 
     pub(super) fn finish_handshake_ok(&self) {
