@@ -504,4 +504,24 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn is_shutdown_and_is_disconnected_reflect_state() -> Result<(), TransportError> {
+        let inbox = HubInboxState::new(4, 2, 2);
+        let (sink, _) = TestSink::new();
+        let feeder = inbox.accept(sink)?;
+        let mut accepted = VecDeque::new();
+        inbox.drain_accepted(&mut accepted);
+        let id = accepted.pop_front().expect("accepted").id;
+
+        assert!(!inbox.is_shutdown());
+        assert!(!inbox.is_disconnected(id));
+
+        feeder.disconnected();
+        assert!(inbox.is_disconnected(id));
+
+        inbox.request_shutdown();
+        assert!(inbox.is_shutdown());
+        Ok(())
+    }
 }

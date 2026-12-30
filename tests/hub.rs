@@ -227,12 +227,25 @@ async fn wake_at_drives_periodic_pushes() -> TestResult {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn broadcast_event_from_another_thread_reaches_all_clients() -> TestResult {
-    struct NoopHandler;
-    impl HubHandler for NoopHandler {}
+    struct TrackOpen {
+        open_tx: std_mpsc::SyncSender<ConnectionId>,
+    }
+    impl HubHandler for TrackOpen {
+        fn on_open(
+            &mut self,
+            _ctx: &mut HubCtx<'_>,
+            conn: ConnectionId,
+            _peer_key: &PublicKey,
+            _auth_payload: &[u8],
+        ) {
+            self.open_tx.send(conn).expect("report open");
+        }
+    }
 
+    let (open_tx, open_rx) = std_mpsc::sync_channel(4);
     let key = Keypair::generate()?;
     let cfg = HubConfig::new("TEST", "1", key.clone())?;
-    let hub = Hub::start(cfg, NoAuth, NoopHandler)?;
+    let hub = Hub::start(cfg, NoAuth, TrackOpen { open_tx })?;
     let handle = hub.handle();
     let server = start_hub_ws_server(hub, key.public).await?;
 
@@ -243,6 +256,12 @@ async fn broadcast_event_from_another_thread_reaches_all_clients() -> TestResult
 
     wait_connected(&client_a).await?;
     wait_connected(&client_b).await?;
+    tokio::task::spawn_blocking(move || -> Result<(), std_mpsc::RecvTimeoutError> {
+        open_rx.recv_timeout(GUARD)?;
+        open_rx.recv_timeout(GUARD)?;
+        Ok(())
+    })
+    .await??;
 
     std::thread::spawn(move || {
         handle
@@ -639,25 +658,275 @@ fn shutdown_closes_accepted_sink_and_disconnects_feeder() -> Result<(), Transpor
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_calls_on_close_for_open_connections() -> TestResult {
     struct TrackClose {
+        open_tx: std_mpsc::SyncSender<ConnectionId>,
         closed_tx: std_mpsc::SyncSender<ConnectionId>,
     }
     impl HubHandler for TrackClose {
+        fn on_open(
+            &mut self,
+            _ctx: &mut HubCtx<'_>,
+            conn: ConnectionId,
+            _peer_key: &PublicKey,
+            _auth_payload: &[u8],
+        ) {
+            self.open_tx.send(conn).expect("report open");
+        }
+
         fn on_close(&mut self, _ctx: &mut HubCtx<'_>, conn: ConnectionId) {
             self.closed_tx.send(conn).expect("report close");
         }
     }
 
+    let (open_tx, open_rx) = std_mpsc::sync_channel(4);
     let (closed_tx, closed_rx) = std_mpsc::sync_channel(4);
     let key = Keypair::generate()?;
     let cfg = HubConfig::new("TEST", "1", key.clone())?;
-    let hub = Hub::start(cfg, NoAuth, TrackClose { closed_tx })?;
+    let hub = Hub::start(cfg, NoAuth, TrackClose { open_tx, closed_tx })?;
     let server = start_hub_ws_server(hub, key.public).await?;
 
     let client = connect_tokio_client(server.addr, server.key, "dev-shutdown")?;
     wait_connected(&client).await?;
+    let _open_id = tokio::task::spawn_blocking(move || open_rx.recv_timeout(GUARD)).await??;
 
     server.hub.shutdown();
     let _closed_id = tokio::task::spawn_blocking(move || closed_rx.recv_timeout(GUARD)).await??;
     client.shutdown();
+    Ok(())
+}
+
+#[test]
+fn drop_hub_without_shutdown_closes_connections_and_stops_hub() -> Result<(), TransportError> {
+    struct NoopHandler;
+    impl HubHandler for NoopHandler {}
+
+    let key = Keypair::generate()?;
+    let cfg = HubConfig::new("TEST", "1", key)?;
+    let hub = Hub::start(cfg, NoAuth, NoopHandler)?;
+    let handle = hub.handle();
+
+    let (sink, closes) = DummySink::new();
+    let feeder = hub.accept(sink)?;
+
+    drop(hub);
+
+    assert_eq!(closes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        handle.broadcast_event(b"after-drop".to_vec(), Priority::Normal),
+        Err(TransportError::Shutdown)
+    );
+    assert_eq!(
+        feeder.feed(b"late".to_vec()),
+        Err(TransportError::ConnectionLost)
+    );
+    Ok(())
+}
+
+#[test]
+fn disconnected_waiting_peer_frees_handshake_slot() -> Result<(), TransportError> {
+    struct NoopHandler;
+    impl HubHandler for NoopHandler {}
+
+    let key = Keypair::generate()?;
+    let mut cfg = HubConfig::new("TEST", "1", key)?;
+    cfg.max_connections = 4;
+    cfg.max_waiting_handshakes = 1;
+    cfg.handshake_timeout = Duration::from_secs(10);
+    let hub = Hub::start(cfg, NoAuth, NoopHandler)?;
+
+    let (s1, _) = DummySink::new();
+    let (s2, closes2) = DummySink::new();
+    let (s3, _) = DummySink::new();
+    let _f1 = hub.accept(s1)?;
+    let f2 = hub.accept(s2)?;
+    assert_eq!(hub.accept(s3).unwrap_err(), TransportError::BufferFull);
+
+    // Peer 2 disconnects while waiting behind peer 1's active handshake.
+    f2.disconnected();
+    drop(f2);
+
+    let deadline = Instant::now() + GUARD;
+    while closes2.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        closes2.load(Ordering::SeqCst),
+        1,
+        "disconnected waiting peer must be pruned and its sink closed"
+    );
+
+    // Freed slot accepts a new peer within the waiting bound.
+    let (s4, _) = DummySink::new();
+    let _f4 = hub.accept(s4)?;
+    hub.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn silent_established_peer_times_out_and_calls_on_close() -> TestResult {
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::atomic::AtomicBool;
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
+    use tokio_tungstenite::tungstenite::protocol::Message;
+
+    struct BlackholeSink {
+        tx: mpsc::UnboundedSender<Option<Message>>,
+        blackhole: Arc<AtomicBool>,
+    }
+
+    impl FrameSink for BlackholeSink {
+        fn send_binary(&self, bytes: &[u8]) -> std::io::Result<()> {
+            if self.blackhole.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            self.tx
+                .send(Some(Message::Binary(bytes.to_vec().into())))
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed"))
+        }
+
+        fn send_text(&self, text: &str) -> std::io::Result<()> {
+            if self.blackhole.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            self.tx
+                .send(Some(Message::Text(text.to_string().into())))
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed"))
+        }
+
+        fn close(&self) {
+            if self.tx.send(None).is_err() {
+                tracing::trace!("ws writer already closed");
+            }
+        }
+    }
+
+    struct TimeoutHandler {
+        blackhole: Arc<AtomicBool>,
+        closed_tx: std_mpsc::SyncSender<ConnectionId>,
+    }
+
+    impl HubHandler for TimeoutHandler {
+        fn on_open(
+            &mut self,
+            _ctx: &mut HubCtx<'_>,
+            _conn: ConnectionId,
+            _peer_key: &PublicKey,
+            _auth_payload: &[u8],
+        ) {
+            self.blackhole.store(true, Ordering::SeqCst);
+        }
+
+        fn on_close(&mut self, _ctx: &mut HubCtx<'_>, conn: ConnectionId) {
+            self.closed_tx.send(conn).expect("report close");
+        }
+    }
+
+    let blackhole = Arc::new(AtomicBool::new(false));
+    let (closed_tx, closed_rx) = std_mpsc::sync_channel(4);
+    let key = Keypair::generate()?;
+    let mut cfg = HubConfig::new("TEST", "1", key.clone())?;
+    cfg.limits.heartbeat_interval = Duration::from_millis(80);
+    cfg.limits.heartbeat_timeout = Duration::from_millis(120);
+    let hub = Arc::new(Hub::start(
+        cfg,
+        NoAuth,
+        TimeoutHandler {
+            blackhole: Arc::clone(&blackhole),
+            closed_tx,
+        },
+    )?);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let accept_hub = Arc::clone(&hub);
+    let bridge_blackhole = Arc::clone(&blackhole);
+    let bridge = tokio::spawn(async move {
+        let Ok((tcp, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else {
+            return;
+        };
+        let (mut ws_sink, mut ws_stream) = ws.split();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Option<Message>>();
+        let writer = tokio::spawn(async move {
+            while let Some(item) = out_rx.recv().await {
+                match item {
+                    Some(msg) => {
+                        if ws_sink.send(msg).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => {
+                        if ws_sink.close().await.is_err() {
+                            tracing::trace!("ws close failed");
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+        let Ok(feeder) = accept_hub.accept(Box::new(BlackholeSink {
+            tx: out_tx,
+            blackhole: Arc::clone(&bridge_blackhole),
+        })) else {
+            writer.abort();
+            return;
+        };
+        while let Some(frame) = ws_stream.next().await {
+            if bridge_blackhole.load(Ordering::SeqCst) {
+                continue;
+            }
+            match frame {
+                Ok(Message::Binary(b)) => {
+                    if feeder.feed(b.to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Ok(Message::Text(t)) => {
+                    if feeder.feed_text(t.to_string()).is_err() {
+                        break;
+                    }
+                }
+                Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_)) => {}
+                Ok(Message::Close(_)) | Err(_) => break,
+            }
+        }
+        // Keep feeder alive while blackholed so only the session timeout can close it.
+        std::future::pending::<()>().await;
+    });
+
+    let client = connect_tokio_client(addr, key.public, "dev-silent")?;
+
+    let _closed_id = tokio::task::spawn_blocking(move || closed_rx.recv_timeout(GUARD)).await??;
+
+    bridge.abort();
+    client.shutdown();
+    hub.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sequential_handshakes_exceeding_waiting_bound_are_accepted() -> TestResult {
+    struct NoopHandler;
+    impl HubHandler for NoopHandler {}
+
+    let key = Keypair::generate()?;
+    let mut cfg = HubConfig::new("TEST", "1", key.clone())?;
+    cfg.max_connections = 4;
+    cfg.max_waiting_handshakes = 1;
+    let hub = Hub::start(cfg, NoAuth, NoopHandler)?;
+    let server = start_hub_ws_server(hub, key.public).await?;
+
+    let mut clients = Vec::new();
+    for i in 0..4 {
+        let client = connect_tokio_client(server.addr, server.key, &format!("dev-seq-{i}"))?;
+        wait_connected(&client).await?;
+        clients.push(client);
+    }
+
+    for client in clients {
+        client.shutdown();
+    }
     Ok(())
 }

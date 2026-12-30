@@ -481,6 +481,7 @@ mod tests {
     struct RecordingHandler {
         requests: Vec<(ConnectionId, u32, Vec<u8>)>,
         events: Vec<(ConnectionId, Vec<u8>)>,
+        wakes: usize,
     }
 
     impl HubHandler for RecordingHandler {
@@ -496,6 +497,10 @@ mod tests {
 
         fn on_event(&mut self, _ctx: &mut HubCtx<'_>, conn: ConnectionId, payload: Vec<u8>) {
             self.events.push((conn, payload));
+        }
+
+        fn on_wake(&mut self, _ctx: &mut HubCtx<'_>) {
+            self.wakes += 1;
         }
     }
 
@@ -704,6 +709,55 @@ mod tests {
         );
         assert_eq!(state.handler.events, vec![(id, b"ev".to_vec())]);
         assert_eq!(state.sessions[&id].deferred.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn fire_wake_waits_until_deadline_passes() -> Result<(), TransportError> {
+        let cfg = HubConfig::new("APP", "1", Keypair::generate()?)?;
+        let (_id, mut state) = make_loop(&cfg)?;
+
+        state.wake_deadline = Some(Instant::now() + Duration::from_secs(60));
+        state.fire_wake();
+        assert_eq!(state.handler.wakes, 0);
+        assert!(state.wake_deadline.is_some());
+
+        let past = Instant::now();
+        std::thread::sleep(Duration::from_millis(5));
+        state.wake_deadline = Some(past);
+        state.fire_wake();
+        assert_eq!(state.handler.wakes, 1);
+        assert!(state.wake_deadline.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn earliest_deadline_places_session_timeout_in_the_future() -> Result<(), TransportError> {
+        let cfg = HubConfig::new("APP", "1", Keypair::generate()?)?;
+        let (_id, state) = make_loop(&cfg)?;
+
+        let before = Instant::now();
+        let deadline = state.earliest_deadline().expect("session timeout deadline");
+        assert!(
+            deadline >= before + Duration::from_secs(1),
+            "expected future session timeout deadline, got {deadline:?} vs {before:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn wait_next_returns_false_on_work_and_true_on_shutdown() -> Result<(), TransportError> {
+        let cfg = HubConfig::new("APP", "1", Keypair::generate()?)?;
+        let (_id, state) = make_loop(&cfg)?;
+
+        state.inbox.push_command(HubCommand::BroadcastEvent {
+            payload: b"ping".to_vec(),
+            priority: Priority::Normal,
+        })?;
+        assert!(!state.wait_next());
+
+        state.inbox.request_shutdown();
+        assert!(state.wait_next());
         Ok(())
     }
 }

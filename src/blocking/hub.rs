@@ -378,4 +378,30 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn finish_answer_clears_inflight_only_on_terminal_response() -> Result<(), TransportError> {
+        let clock = BlockingClock::start();
+        let (id, mut session) = make_session(8, 256);
+        session.inflight.insert(7, Priority::RealTime);
+        let mut sessions = HashMap::from([(id, session)]);
+        let mut wake = None;
+        let mut ctx = HubCtx {
+            sessions: &mut sessions,
+            clock,
+            wake_deadline: &mut wake,
+        };
+
+        ctx.stream_item(id, 7, b"part".to_vec())?;
+        assert_eq!(
+            ctx.sessions[&id].inflight.get(&7),
+            Some(&Priority::RealTime)
+        );
+        assert_eq!(ctx.sessions[&id].request_priority(7), Priority::RealTime);
+
+        ctx.respond(id, 7, b"final".to_vec())?;
+        assert!(!ctx.sessions[&id].inflight.contains_key(&7));
+        assert_eq!(ctx.sessions[&id].request_priority(7), Priority::Normal);
+        Ok(())
+    }
 }
