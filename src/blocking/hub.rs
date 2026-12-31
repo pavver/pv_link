@@ -23,9 +23,10 @@ use std::time::{Duration, Instant};
 
 /// Synchronous callback interface run on the single [`Hub`] thread.
 ///
-/// Implementations must not block, because every accepted connection shares this thread.
-/// Peer upload body frames (`StreamItem` on a peer request) are not delivered to this trait and
-/// are refused with [`ErrorCode::Unavailable`].
+/// Implementations must not block for long, because every accepted connection shares this
+/// thread. A peer's upload body (`StreamItem`s and `StreamEnd` on its request) reaches
+/// [`on_body`](Self::on_body) and [`on_body_end`](Self::on_body_end); by default it is refused
+/// with [`ErrorCode::Unavailable`].
 pub trait HubHandler: Send {
     /// Called once a connection finishes setup and authentication.
     fn on_open(
@@ -44,6 +45,25 @@ pub trait HubHandler: Send {
         _conn: ConnectionId,
         _id: u32,
         _payload: Vec<u8>,
+    ) {
+    }
+
+    /// Called with each item of the upload body of the peer's request `id`. A handler that
+    /// answers before the body ends gets the items still on their way, and ignores them.
+    fn on_body(&mut self, ctx: &mut HubCtx<'_>, conn: ConnectionId, id: u32, _item: Vec<u8>) {
+        if let Err(error) = ctx.send_error(conn, id, ErrorCode::Unavailable) {
+            tracing::debug!(connection = %conn, id, %error, "refusing an upload body failed");
+        }
+    }
+
+    /// Called when the upload body of the peer's request `id` ends: `error` is the peer's
+    /// reason when it gave up on the body.
+    fn on_body_end(
+        &mut self,
+        _ctx: &mut HubCtx<'_>,
+        _conn: ConnectionId,
+        _id: u32,
+        _error: Option<Vec<u8>>,
     ) {
     }
 

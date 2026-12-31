@@ -223,13 +223,8 @@ impl<A: BlockingAcceptAuth, H: HubHandler> HubLoop<'_, A, H> {
             self.clock.now(),
         );
         self.sessions.insert(hs.id, session);
-        let mut ctx = HubCtx {
-            sessions: &mut self.sessions,
-            clock: self.clock,
-            wake_deadline: &mut self.wake_deadline,
-        };
-        self.handler
-            .on_open(&mut ctx, hs.id, &peer_key, &auth_payload);
+        let (handler, mut ctx) = self.handler_ctx();
+        handler.on_open(&mut ctx, hs.id, &peer_key, &auth_payload);
     }
 
     fn on_handshake_failed(&mut self, hs: ActiveHandshake<'_>, err: TransportError) {
@@ -335,6 +330,16 @@ impl<A: BlockingAcceptAuth, H: HubHandler> HubLoop<'_, A, H> {
         }
     }
 
+    /// The handler and the context its callbacks get, borrowed side by side.
+    fn handler_ctx(&mut self) -> (&mut H, HubCtx<'_>) {
+        let ctx = HubCtx {
+            sessions: &mut self.sessions,
+            clock: self.clock,
+            wake_deadline: &mut self.wake_deadline,
+        };
+        (&mut self.handler, ctx)
+    }
+
     fn dispatch_message(&mut self, conn_id: ConnectionId, msg: Message) {
         let Message {
             kind,
@@ -350,40 +355,28 @@ impl<A: BlockingAcceptAuth, H: HubHandler> HubLoop<'_, A, H> {
                 if let Some(conn) = self.sessions.get_mut(&conn_id) {
                     conn.inflight.insert(req_id, priority);
                 }
-                let mut ctx = HubCtx {
-                    sessions: &mut self.sessions,
-                    clock: self.clock,
-                    wake_deadline: &mut self.wake_deadline,
-                };
-                self.handler.on_request(&mut ctx, conn_id, req_id, payload);
+                let (handler, mut ctx) = self.handler_ctx();
+                handler.on_request(&mut ctx, conn_id, req_id, payload);
             }
             MessageRoute::Event => {
-                let mut ctx = HubCtx {
-                    sessions: &mut self.sessions,
-                    clock: self.clock,
-                    wake_deadline: &mut self.wake_deadline,
-                };
-                self.handler.on_event(&mut ctx, conn_id, payload);
+                let (handler, mut ctx) = self.handler_ctx();
+                handler.on_event(&mut ctx, conn_id, payload);
             }
             MessageRoute::PeerBody => {
-                if let Some(conn) = self.sessions.get_mut(&conn_id) {
-                    let prio = conn.take_priority(req_id);
-                    queue_refusal_msg(
-                        conn_id,
-                        req_id,
-                        prio,
-                        ErrorCode::Unavailable,
-                        &mut conn.deferred,
-                    );
-                }
+                let (handler, mut ctx) = self.handler_ctx();
+                handler.on_body(&mut ctx, conn_id, req_id, payload);
+            }
+            MessageRoute::PeerBodyEnd => {
+                let (handler, mut ctx) = self.handler_ctx();
+                let error = (!payload.is_empty()).then_some(payload);
+                handler.on_body_end(&mut ctx, conn_id, req_id, error);
             }
             MessageRoute::PeerCancel => {
                 if let Some(conn) = self.sessions.get_mut(&conn_id) {
                     conn.inflight.remove(&req_id);
                 }
             }
-            MessageRoute::PeerBodyEnd
-            | MessageRoute::AnswerStreamItem
+            MessageRoute::AnswerStreamItem
             | MessageRoute::AnswerTerminal
             | MessageRoute::Ignore => {}
         }
@@ -408,12 +401,8 @@ impl<A: BlockingAcceptAuth, H: HubHandler> HubLoop<'_, A, H> {
             return;
         }
         self.wake_deadline = None;
-        let mut ctx = HubCtx {
-            sessions: &mut self.sessions,
-            clock: self.clock,
-            wake_deadline: &mut self.wake_deadline,
-        };
-        self.handler.on_wake(&mut ctx);
+        let (handler, mut ctx) = self.handler_ctx();
+        handler.on_wake(&mut ctx);
     }
 
     fn flush_and_reap(&mut self) {
@@ -439,12 +428,8 @@ impl<A: BlockingAcceptAuth, H: HubHandler> HubLoop<'_, A, H> {
     fn finish_session(&mut self, id: ConnectionId, conn: HubSession) {
         conn.sink.close();
         self.inbox.drop_connection(id, false);
-        let mut ctx = HubCtx {
-            sessions: &mut self.sessions,
-            clock: self.clock,
-            wake_deadline: &mut self.wake_deadline,
-        };
-        self.handler.on_close(&mut ctx, id);
+        let (handler, mut ctx) = self.handler_ctx();
+        handler.on_close(&mut ctx, id);
     }
 
     fn earliest_deadline(&self) -> Option<Instant> {

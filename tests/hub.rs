@@ -634,6 +634,48 @@ async fn peer_upload_body_is_refused_with_unavailable() -> TestResult {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handler_takes_a_peer_upload_body_and_answers_at_its_end() -> TestResult {
+    struct Collect {
+        got: Vec<u8>,
+    }
+    impl HubHandler for Collect {
+        fn on_body(&mut self, _ctx: &mut HubCtx<'_>, _conn: ConnectionId, _id: u32, item: Vec<u8>) {
+            self.got.extend_from_slice(&item);
+        }
+        fn on_body_end(
+            &mut self,
+            ctx: &mut HubCtx<'_>,
+            conn: ConnectionId,
+            id: u32,
+            error: Option<Vec<u8>>,
+        ) {
+            assert_eq!(error, None);
+            let got = std::mem::take(&mut self.got);
+            ctx.respond(conn, id, format!("{} bytes", got.len()).into_bytes())
+                .expect("respond");
+        }
+    }
+
+    let key = Keypair::generate()?;
+    let mut cfg = HubConfig::new("TEST", "1", key.clone())?;
+    cfg.limits.incoming_capacity = 2;
+    let hub = Hub::start(cfg, NoAuth, Collect { got: Vec::new() })?;
+    let server = start_hub_ws_server(hub, key.public).await?;
+    let client = connect_tokio_client(server.addr, server.key, "dev-upload")?;
+
+    let body = futures_util::stream::iter((0..40).map(|i| vec![i as u8; 1000]));
+    let answer = tokio::time::timeout(
+        GUARD,
+        client.request_with_body(b"upload".to_vec(), Priority::Normal, body),
+    )
+    .await??;
+    assert_eq!(answer, b"40000 bytes");
+
+    client.shutdown();
+    Ok(())
+}
+
 #[test]
 fn shutdown_closes_accepted_sink_and_disconnects_feeder() -> Result<(), TransportError> {
     struct NoopHandler;

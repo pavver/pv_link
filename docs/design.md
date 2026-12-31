@@ -158,7 +158,8 @@ impl Session {
   одне рукостискання (`ActiveHandshake`, покроковий `ServerSetup` у `src/blocking/accept.rs`);
   наступні чекають своєї черги (ранні кадри лишаються в черзі їхнього фідера, таймаут рахується
   від старту їхньої черги, понад `max_connections` / `max_waiting_handshakes` — відмова `BufferFull`).
-  Завантаження тілом-потоком від клієнта до хаба відхиляється з `ErrorCode::Unavailable`. Клей до
+  Тіло-потік запиту співрозмовника (файл прошивки) приходить у `HubHandler::on_body` / `on_body_end`;
+  обробник, що їх не перевизначив, відхиляє його з `ErrorCode::Unavailable`. Клей до
   `EspHttpServer` живе в прошивці, не в `pv_link`.
 - **Канал до сервера через той самий `Hub` (зроблено, перевірено на хості проти tokio-сервера).**
   `Hub::dial(url, pinned_server_key, auth, connect_timeout)` з'єднується з сервером по TCP і робить
