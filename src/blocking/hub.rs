@@ -5,7 +5,6 @@ use super::accept::{BlockingAcceptAuth, HubConfig};
 use super::conn::{BlockingClock, join_thread, named_thread};
 use super::dial::{DialedLink, split};
 use super::hub_loop::{HubSession, hub_loop};
-use super::io::queue_refusal_msg;
 use super::pushed::{Dial, FrameFeeder, FrameSink, HubCommand, HubInboxState};
 use super::setup::BlockingAuth;
 use super::url::parse_ws_url;
@@ -51,9 +50,7 @@ pub trait HubHandler: Send {
     /// Called with each item of the upload body of the peer's request `id`. A handler that
     /// answers before the body ends gets the items still on their way, and ignores them.
     fn on_body(&mut self, ctx: &mut HubCtx<'_>, conn: ConnectionId, id: u32, _item: Vec<u8>) {
-        if let Err(error) = ctx.send_error(conn, id, ErrorCode::Unavailable) {
-            tracing::debug!(connection = %conn, id, %error, "refusing an upload body failed");
-        }
+        ctx.refuse(conn, id, ErrorCode::Unavailable);
     }
 
     /// Called when the upload body of the peer's request `id` ends: `error` is the peer's
@@ -146,6 +143,13 @@ impl HubCtx<'_> {
         res
     }
 
+    /// Refuse request `id` with `code`, sent even when the send queue is full.
+    pub(super) fn refuse(&mut self, conn: ConnectionId, id: u32, code: ErrorCode) {
+        if let Some(session) = self.sessions.get_mut(&conn) {
+            session.refuse(id, code);
+        }
+    }
+
     /// Send an uncorrelated event to `conn` without blocking.
     pub fn send_event(
         &mut self,
@@ -194,14 +198,7 @@ pub(super) fn offer_answer(
             session.inflight.remove(&id);
         }
         Err(TransportError::MessageTooLarge { .. }) => {
-            let priority = session.take_priority(id);
-            queue_refusal_msg(
-                session.id,
-                id,
-                priority,
-                ErrorCode::MessageTooLarge,
-                &mut session.deferred,
-            );
+            session.refuse(id, ErrorCode::MessageTooLarge)
         }
         _ => {}
     }

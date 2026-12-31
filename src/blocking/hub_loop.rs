@@ -63,6 +63,12 @@ impl HubSession {
         self.inflight.remove(&id).unwrap_or(Priority::Normal)
     }
 
+    /// Ends request `id` with an `Error` chunk of `code`, sent even when the queue is full.
+    pub(super) fn refuse(&mut self, id: u32, code: ErrorCode) {
+        let priority = self.take_priority(id);
+        queue_refusal_msg(self.id, id, priority, code, &mut self.deferred);
+    }
+
     pub(super) fn push_nonblocking(
         &mut self,
         kind: ChunkKind,
@@ -315,14 +321,7 @@ impl<A: BlockingAcceptAuth, H: HubHandler> HubLoop<'_, A, H> {
                     if let Some(conn) = self.sessions.get_mut(&id)
                         && route_too_large(kind, req_id, conn.role) == TooLargeRoute::Refuse
                     {
-                        let priority = conn.take_priority(req_id);
-                        queue_refusal_msg(
-                            id,
-                            req_id,
-                            priority,
-                            ErrorCode::MessageTooLarge,
-                            &mut conn.deferred,
-                        );
+                        conn.refuse(req_id, ErrorCode::MessageTooLarge);
                     }
                 }
                 Event::Rtt(_) | Event::Closed(_) => {}
