@@ -96,5 +96,9 @@ name = "hub"
 required-features = ["ws", "blocking"]
 
 [[test]]
+name = "hub_dial"
+required-features = ["server", "blocking"]
+
+[[test]]
 name = "attempts"
 required-features = ["ws"]

@@ -1,12 +1,15 @@
 //! Pushed-frame sink, non-blocking feeder, and shared wake inbox for the blocking [`Hub`](super::Hub).
 
+use super::setup::BlockingAuth;
 use crate::connection::ConnectionId;
+use crate::crypto::PublicKey;
 use crate::error::TransportError;
-use crate::frame::Priority;
+use crate::frame::{ChunkKind, Priority};
 use parking_lot::{Condvar, Mutex};
 use pv_link_core::link::LinkMessage;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::mpsc::SyncSender;
 use std::time::Instant;
 
 /// Maximum queued cross-thread commands (e.g. `broadcast_event`) waiting for the hub thread.
@@ -55,6 +58,15 @@ pub(super) enum FramePop {
 
 /// Cross-thread command delivered to the hub loop.
 pub(super) enum HubCommand {
+    /// Queue an answer to request `id` of `conn`; `done` learns the outcome, `Ok(Some)`
+    /// handing the payload back when the connection's queue had no room.
+    Answer {
+        conn: ConnectionId,
+        id: u32,
+        kind: ChunkKind,
+        payload: Vec<u8>,
+        done: SyncSender<Result<Option<Vec<u8>>, TransportError>>,
+    },
     /// Send an uncorrelated event to every established connection.
     BroadcastEvent {
         payload: Vec<u8>,
@@ -66,6 +78,14 @@ pub(super) enum HubCommand {
 pub(super) struct WaitingConn {
     pub(super) id: ConnectionId,
     pub(super) sink: Box<dyn FrameSink>,
+    /// Set for a connection the hub dialed: the hub leads its setup as the client.
+    pub(super) dial: Option<Dial>,
+}
+
+/// How the hub leads the setup of a connection it dialed.
+pub(super) struct Dial {
+    pub(super) pinned_server_key: Option<PublicKey>,
+    pub(super) auth: Box<dyn BlockingAuth + Send>,
 }
 
 struct ConnInbox {
@@ -173,6 +193,23 @@ impl HubInboxState {
         self: &Arc<Self>,
         sink: Box<dyn FrameSink>,
     ) -> Result<FrameFeeder, TransportError> {
+        self.enqueue(sink, None)
+    }
+
+    /// Queue a connection the hub dialed; its setup runs as the client, per `dial`.
+    pub(super) fn accept_dialed(
+        self: &Arc<Self>,
+        sink: Box<dyn FrameSink>,
+        dial: Dial,
+    ) -> Result<FrameFeeder, TransportError> {
+        self.enqueue(sink, Some(dial))
+    }
+
+    fn enqueue(
+        self: &Arc<Self>,
+        sink: Box<dyn FrameSink>,
+        dial: Option<Dial>,
+    ) -> Result<FrameFeeder, TransportError> {
         let mut inbox = self.inbox.lock();
         inbox.can_accept()?;
         let id = ConnectionId::next();
@@ -180,7 +217,7 @@ impl HubInboxState {
         inbox.queues.insert(id, ConnInbox::new(cap));
         inbox.total_connections += 1;
         inbox.pending_handshakes += 1;
-        inbox.accepted.push_back(WaitingConn { id, sink });
+        inbox.accepted.push_back(WaitingConn { id, sink, dial });
         self.ready.notify_one();
         Ok(FrameFeeder {
             guard: Arc::new(FeederGuard {
@@ -191,6 +228,18 @@ impl HubInboxState {
     }
 
     fn push_frame(&self, id: ConnectionId, msg: LinkMessage) -> Result<(), TransportError> {
+        match self.offer_frame(id, msg)? {
+            None => Ok(()),
+            Some(_) => Err(TransportError::BufferFull),
+        }
+    }
+
+    /// Queue `msg`, or hand it back (`Ok(Some)`) when the connection's queue is full.
+    fn offer_frame(
+        &self,
+        id: ConnectionId,
+        msg: LinkMessage,
+    ) -> Result<Option<LinkMessage>, TransportError> {
         let mut inbox = self.inbox.lock();
         let Some(q) = inbox.queues.get_mut(&id) else {
             return Err(TransportError::ConnectionLost);
@@ -199,11 +248,11 @@ impl HubInboxState {
             return Err(TransportError::ConnectionLost);
         }
         if q.items.len() >= q.capacity {
-            return Err(TransportError::BufferFull);
+            return Ok(Some(msg));
         }
         q.items.push_back(msg);
         self.ready.notify_one();
-        Ok(())
+        Ok(None)
     }
 
     fn mark_disconnected(&self, id: ConnectionId) {
@@ -217,16 +266,29 @@ impl HubInboxState {
     }
 
     pub(super) fn push_command(&self, cmd: HubCommand) -> Result<(), TransportError> {
+        match self.offer_command(cmd, |cmd| cmd)? {
+            None => Ok(()),
+            Some(_) => Err(TransportError::BufferFull),
+        }
+    }
+
+    /// Queue the command `make` builds from `item`, or hand `item` back (`Ok(Some)`) when the
+    /// command queue is full.
+    pub(super) fn offer_command<T>(
+        &self,
+        item: T,
+        make: impl FnOnce(T) -> HubCommand,
+    ) -> Result<Option<T>, TransportError> {
         let mut inbox = self.inbox.lock();
         if inbox.shutdown {
             return Err(TransportError::Shutdown);
         }
         if inbox.commands.len() >= MAX_HUB_COMMANDS {
-            return Err(TransportError::BufferFull);
+            return Ok(Some(item));
         }
-        inbox.commands.push_back(cmd);
+        inbox.commands.push_back(make(item));
         self.ready.notify_one();
-        Ok(())
+        Ok(None)
     }
 
     pub(super) fn request_shutdown(&self) {
@@ -357,6 +419,15 @@ impl FrameFeeder {
         self.guard
             .state
             .push_frame(self.guard.id, LinkMessage::Text(text))
+    }
+
+    pub(super) fn connection_id(&self) -> ConnectionId {
+        self.guard.id
+    }
+
+    /// Queue one received frame, or hand it back (`Ok(Some)`) when the queue is full.
+    pub(super) fn offer(&self, msg: LinkMessage) -> Result<Option<LinkMessage>, TransportError> {
+        self.guard.state.offer_frame(self.guard.id, msg)
     }
 
     /// Signal that the underlying WebSocket closed. Never blocks.

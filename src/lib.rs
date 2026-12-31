@@ -91,5 +91,6 @@ pub use server::{ConnectionHandle, IncomingReceiver, ServerConfig, ServerConnect
 #[cfg(all(feature = "blocking", not(target_arch = "wasm32")))]
 pub use blocking::{
     AuthStep, BlockingAcceptAuth, BlockingAuth, BlockingConfig, BlockingConnection,
-    BlockingResponder, FrameFeeder, FrameSink, Hub, HubConfig, HubCtx, HubHandle, HubHandler,
+    BlockingResponder, DialedLink, FrameFeeder, FrameSink, Hub, HubConfig, HubCtx, HubHandle,
+    HubHandler, LinkCloser,
 };

@@ -47,6 +47,24 @@ pub(crate) fn push_nonblocking(
     id: u32,
     payload: Vec<u8>,
 ) -> Result<(), TransportError> {
+    match offer_message(session, kind, priority, id, payload)? {
+        None => Ok(()),
+        Some(_) => Err(TransportError::BufferFull),
+    }
+}
+
+/// Queue a data message, or hand its payload back (`Ok(Some)`) when its level has no room.
+#[cfg(any(
+    feature = "server",
+    all(feature = "blocking", not(target_arch = "wasm32"))
+))]
+pub(crate) fn offer_message(
+    session: &mut pv_link_core::session::Session,
+    kind: crate::frame::ChunkKind,
+    priority: crate::frame::Priority,
+    id: u32,
+    payload: Vec<u8>,
+) -> Result<Option<Vec<u8>>, TransportError> {
     let msg = crate::frame::Message {
         kind,
         priority,
@@ -54,8 +72,8 @@ pub(crate) fn push_nonblocking(
         payload,
     };
     match session.push(msg)? {
-        pv_link_core::mux::Push::Queued => Ok(()),
-        pv_link_core::mux::Push::Full(_) => Err(TransportError::BufferFull),
+        pv_link_core::mux::Push::Queued => Ok(None),
+        pv_link_core::mux::Push::Full(msg) => Ok(Some(msg.payload)),
     }
 }
 

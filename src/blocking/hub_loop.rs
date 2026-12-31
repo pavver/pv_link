@@ -2,7 +2,7 @@
 
 use super::accept::{ActiveHandshake, BlockingAcceptAuth, HandshakeProgress, HubConfig};
 use super::conn::BlockingClock;
-use super::hub::{HubCtx, HubHandler};
+use super::hub::{HubCtx, HubHandler, offer_answer};
 use super::io::{fire_session_timeout, flush_deferred_into, queue_refusal_msg};
 use super::pushed::{
     FramePop, FrameSink, HubCommand, HubInboxState, WaitingConn, send_sink_message,
@@ -22,6 +22,8 @@ use std::time::Instant;
 pub(super) struct HubSession {
     pub(super) id: ConnectionId,
     pub(super) session: Session,
+    /// Our side of this connection: picks which request ids are the peer's.
+    role: Role,
     sink: Box<dyn FrameSink>,
     pub(super) deferred: VecDeque<Message>,
     pub(super) inflight: HashMap<u32, Priority>,
@@ -30,6 +32,7 @@ pub(super) struct HubSession {
 impl HubSession {
     pub(super) fn new(
         id: ConnectionId,
+        role: Role,
         sink: Box<dyn FrameSink>,
         done: Established,
         limits: &ConnectionLimits,
@@ -45,6 +48,7 @@ impl HubSession {
         Self {
             id,
             session,
+            role,
             sink,
             deferred: VecDeque::new(),
             inflight: HashMap::new(),
@@ -67,6 +71,17 @@ impl HubSession {
         payload: Vec<u8>,
     ) -> Result<(), TransportError> {
         crate::connection::push_nonblocking(&mut self.session, kind, priority, id, payload)
+    }
+
+    /// Queue a message, or hand its payload back (`Ok(Some)`) when the queue has no room.
+    pub(super) fn offer(
+        &mut self,
+        kind: ChunkKind,
+        priority: Priority,
+        id: u32,
+        payload: Vec<u8>,
+    ) -> Result<Option<Vec<u8>>, TransportError> {
+        crate::connection::offer_message(&mut self.session, kind, priority, id, payload)
     }
 
     /// Flush deferred refusals and ready chunks; returns `false` when the connection has ended.
@@ -180,7 +195,7 @@ impl<A: BlockingAcceptAuth, H: HubHandler> HubLoop<'_, A, H> {
                         break;
                     };
                     let deadline = Instant::now() + self.config.handshake_timeout;
-                    ActiveHandshake::new(next.id, next.sink, self.config, deadline)
+                    ActiveHandshake::new(next.id, next.sink, next.dial, self.config, deadline)
                 }
             };
             match hs.advance(&self.inbox, &mut self.auth, Instant::now()) {
@@ -198,7 +213,15 @@ impl<A: BlockingAcceptAuth, H: HubHandler> HubLoop<'_, A, H> {
         self.inbox.finish_handshake_ok();
         let peer_key = done.peer_key;
         let auth_payload = done.payload.clone();
-        let session = HubSession::new(hs.id, hs.sink, done, &self.config.limits, self.clock.now());
+        let role = hs.role();
+        let session = HubSession::new(
+            hs.id,
+            role,
+            hs.sink,
+            done,
+            &self.config.limits,
+            self.clock.now(),
+        );
         self.sessions.insert(hs.id, session);
         let mut ctx = HubCtx {
             sessions: &mut self.sessions,
@@ -219,19 +242,38 @@ impl<A: BlockingAcceptAuth, H: HubHandler> HubLoop<'_, A, H> {
         self.inbox.drain_commands(&mut self.commands);
         while let Some(cmd) = self.commands.pop_front() {
             match cmd {
-                HubCommand::BroadcastEvent { payload, priority } => {
-                    for session in self.sessions.values_mut() {
-                        if let Err(e) =
-                            session.push_nonblocking(ChunkKind::Event, priority, 0, payload.clone())
-                        {
-                            tracing::debug!(
-                                connection = %session.id,
-                                error = %e,
-                                "broadcast event skipped for connection"
-                            );
-                        }
+                HubCommand::Answer {
+                    conn,
+                    id,
+                    kind,
+                    payload,
+                    done,
+                } => {
+                    let outcome = match self.sessions.get_mut(&conn) {
+                        Some(session) => offer_answer(session, id, kind, payload),
+                        None => Err(TransportError::ConnectionLost),
+                    };
+                    if done.send(outcome).is_err() {
+                        tracing::debug!(connection = %conn, "answer's sender stopped waiting");
                     }
                 }
+                HubCommand::BroadcastEvent { payload, priority } => {
+                    self.broadcast(&payload, priority);
+                }
+            }
+        }
+    }
+
+    fn broadcast(&mut self, payload: &[u8], priority: Priority) {
+        for session in self.sessions.values_mut() {
+            if let Err(e) =
+                session.push_nonblocking(ChunkKind::Event, priority, 0, payload.to_vec())
+            {
+                tracing::debug!(
+                    connection = %session.id,
+                    error = %e,
+                    "broadcast event skipped for connection"
+                );
             }
         }
     }
@@ -276,7 +318,7 @@ impl<A: BlockingAcceptAuth, H: HubHandler> HubLoop<'_, A, H> {
                 Event::Message(msg) => self.dispatch_message(id, msg),
                 Event::TooLarge { kind, id: req_id } => {
                     if let Some(conn) = self.sessions.get_mut(&id)
-                        && route_too_large(kind, req_id, Role::Acceptor) == TooLargeRoute::Refuse
+                        && route_too_large(kind, req_id, conn.role) == TooLargeRoute::Refuse
                     {
                         let priority = conn.take_priority(req_id);
                         queue_refusal_msg(
@@ -300,7 +342,10 @@ impl<A: BlockingAcceptAuth, H: HubHandler> HubLoop<'_, A, H> {
             id: req_id,
             payload,
         } = msg;
-        match route_message(kind, req_id, Role::Acceptor) {
+        let Some(role) = self.sessions.get(&conn_id).map(|conn| conn.role) else {
+            return;
+        };
+        match route_message(kind, req_id, role) {
             MessageRoute::PeerRequest => {
                 if let Some(conn) = self.sessions.get_mut(&conn_id) {
                     conn.inflight.insert(req_id, priority);
@@ -527,7 +572,10 @@ mod tests {
             rx,
         };
         let id = ConnectionId::next();
-        Ok((id, HubSession::new(id, sink, done, &limits, clock.now())))
+        Ok((
+            id,
+            HubSession::new(id, Role::Acceptor, sink, done, &limits, clock.now()),
+        ))
     }
 
     fn make_failing_session()

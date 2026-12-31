@@ -3,9 +3,13 @@
 
 use super::accept::{BlockingAcceptAuth, HubConfig};
 use super::conn::{BlockingClock, join_thread, named_thread};
+use super::dial::{DialedLink, split};
 use super::hub_loop::{HubSession, hub_loop};
 use super::io::queue_refusal_msg;
-use super::pushed::{FrameFeeder, FrameSink, HubCommand, HubInboxState};
+use super::pushed::{Dial, FrameFeeder, FrameSink, HubCommand, HubInboxState};
+use super::setup::BlockingAuth;
+use super::url::parse_ws_url;
+use super::ws::WsStream;
 use crate::connection::ConnectionId;
 use crate::connection::routing::stream_end_payload;
 use crate::crypto::PublicKey;
@@ -15,7 +19,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Synchronous callback interface run on the single [`Hub`] thread.
 ///
@@ -70,7 +74,7 @@ impl HubCtx<'_> {
         id: u32,
         payload: Vec<u8>,
     ) -> Result<(), TransportError> {
-        self.send_answer(conn, id, ChunkKind::Response, true, payload)
+        self.send_answer(conn, id, ChunkKind::Response, payload)
     }
 
     /// Send one element of a streamed response to request `id` without blocking.
@@ -80,7 +84,7 @@ impl HubCtx<'_> {
         id: u32,
         payload: Vec<u8>,
     ) -> Result<(), TransportError> {
-        self.send_answer(conn, id, ChunkKind::StreamItem, false, payload)
+        self.send_answer(conn, id, ChunkKind::StreamItem, payload)
     }
 
     fn send_answer(
@@ -88,13 +92,12 @@ impl HubCtx<'_> {
         conn: ConnectionId,
         id: u32,
         kind: ChunkKind,
-        terminal: bool,
         payload: Vec<u8>,
     ) -> Result<(), TransportError> {
-        let session = self.session_mut(conn)?;
-        let priority = session.request_priority(id);
-        let res = session.push_nonblocking(kind, priority, id, payload);
-        finish_answer(session, id, terminal, res)
+        match offer_answer(self.session_mut(conn)?, id, kind, payload)? {
+            None => Ok(()),
+            Some(_) => Err(TransportError::BufferFull),
+        }
     }
 
     /// Finish the stream of request `id`; `error` is an opaque non-empty error payload.
@@ -104,14 +107,7 @@ impl HubCtx<'_> {
         id: u32,
         error: Option<Vec<u8>>,
     ) -> Result<(), TransportError> {
-        let session = self.session_mut(conn)?;
-        let priority = session.request_priority(id);
-        let payload = stream_end_payload(error);
-        let res = session.push_nonblocking(ChunkKind::StreamEnd, priority, id, payload);
-        if res.is_ok() {
-            session.inflight.remove(&id);
-        }
-        res
+        self.send_answer(conn, id, ChunkKind::StreamEnd, stream_end_payload(error))
     }
 
     /// Report a transport-level error for request `id`.
@@ -163,14 +159,18 @@ impl HubCtx<'_> {
     }
 }
 
-fn finish_answer(
+/// Queue answer `kind` to request `id` of `session`, or hand `payload` back (`Ok(Some)`) when
+/// the queue has no room. A final answer ends the request; one too large is refused instead.
+pub(super) fn offer_answer(
     session: &mut HubSession,
     id: u32,
-    terminal: bool,
-    res: Result<(), TransportError>,
-) -> Result<(), TransportError> {
+    kind: ChunkKind,
+    payload: Vec<u8>,
+) -> Result<Option<Vec<u8>>, TransportError> {
+    let priority = session.request_priority(id);
+    let res = session.offer(kind, priority, id, payload);
     match &res {
-        Ok(()) if terminal => {
+        Ok(None) if kind != ChunkKind::StreamItem => {
             session.inflight.remove(&id);
         }
         Err(TransportError::MessageTooLarge { .. }) => {
@@ -188,7 +188,11 @@ fn finish_answer(
     res
 }
 
-/// Cloneable cross-thread handle for broadcasting events through a running [`Hub`].
+/// How long a [`HubHandle`] answer waits before offering itself again to a full queue.
+const FULL_QUEUE_RETRY: Duration = Duration::from_millis(10);
+
+/// Cloneable cross-thread handle for broadcasting events and answering requests through a
+/// running [`Hub`].
 #[derive(Clone)]
 pub struct HubHandle {
     inbox: Arc<HubInboxState>,
@@ -213,6 +217,72 @@ impl HubHandle {
         self.inbox
             .push_command(HubCommand::BroadcastEvent { payload, priority })
     }
+
+    /// Send the single response to request `id` of `conn` from a thread other than the hub's,
+    /// for an answer the hub handler must not wait for. Blocks until the hub has queued it,
+    /// waiting while the connection's queue is full; never call it on the hub thread (use
+    /// [`HubCtx::respond`] there): it would wait for itself.
+    ///
+    /// Returns [`TransportError::ConnectionLost`] once `conn` is gone, or
+    /// [`TransportError::Shutdown`] once the hub has stopped.
+    pub fn respond(
+        &self,
+        conn: ConnectionId,
+        id: u32,
+        payload: Vec<u8>,
+    ) -> Result<(), TransportError> {
+        self.answer(conn, id, ChunkKind::Response, payload)
+    }
+
+    /// Send one element of a streamed response to request `id`, like [`respond`](Self::respond).
+    pub fn stream_item(
+        &self,
+        conn: ConnectionId,
+        id: u32,
+        payload: Vec<u8>,
+    ) -> Result<(), TransportError> {
+        self.answer(conn, id, ChunkKind::StreamItem, payload)
+    }
+
+    /// Finish the stream of request `id`, like [`respond`](Self::respond); `error` is an
+    /// opaque non-empty error payload.
+    pub fn stream_end(
+        &self,
+        conn: ConnectionId,
+        id: u32,
+        error: Option<Vec<u8>>,
+    ) -> Result<(), TransportError> {
+        self.answer(conn, id, ChunkKind::StreamEnd, stream_end_payload(error))
+    }
+
+    fn answer(
+        &self,
+        conn: ConnectionId,
+        id: u32,
+        kind: ChunkKind,
+        mut payload: Vec<u8>,
+    ) -> Result<(), TransportError> {
+        loop {
+            let (done, outcome) = std::sync::mpsc::sync_channel(1);
+            let make = |payload| HubCommand::Answer {
+                conn,
+                id,
+                kind,
+                payload,
+                done,
+            };
+            payload = match self.inbox.offer_command(payload, make)? {
+                Some(back) => back,
+                None => match outcome.recv() {
+                    Ok(Ok(None)) => return Ok(()),
+                    Ok(Ok(Some(back))) => back,
+                    Ok(Err(error)) => return Err(error),
+                    Err(_) => return Err(TransportError::Shutdown),
+                },
+            };
+            std::thread::sleep(FULL_QUEUE_RETRY);
+        }
+    }
 }
 
 /// Single-thread blocking server hub owning all accepted connections and their handshake queue.
@@ -221,6 +291,8 @@ impl HubHandle {
 pub struct Hub {
     inbox: Arc<HubInboxState>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    /// The hub's handshake timeout, also the I/O timeout of the sockets it dials.
+    handshake_timeout: Duration,
 }
 
 impl std::fmt::Debug for Hub {
@@ -237,6 +309,7 @@ impl Hub {
         handler: impl HubHandler + 'static,
     ) -> Result<Self, TransportError> {
         config.validate()?;
+        let handshake_timeout = config.handshake_timeout;
         let inbox = HubInboxState::new(
             config.max_connections,
             config.max_waiting_handshakes,
@@ -250,6 +323,7 @@ impl Hub {
         Ok(Self {
             inbox,
             thread: Mutex::new(Some(handle)),
+            handshake_timeout,
         })
     }
 
@@ -259,6 +333,31 @@ impl Hub {
     /// `max_waiting_handshakes` has been reached, or [`TransportError::Shutdown`] once stopped.
     pub fn accept(&self, sink: Box<dyn FrameSink>) -> Result<FrameFeeder, TransportError> {
         self.inbox.accept(sink)
+    }
+
+    /// Dial a server at plain `ws://` `url` and hand the connection to the hub, which runs its
+    /// setup as the client (with this hub's key and protocol, `auth` and the expected
+    /// `pinned_server_key`; `None` accepts any) and then serves it like any other connection.
+    ///
+    /// The TCP connect (within `connect_timeout`) and WebSocket upgrade run on the calling
+    /// thread; call [`DialedLink::run`] on a thread of your own to carry the server's frames.
+    /// The Noise handshake runs on the hub thread, so that thread needs no room for it.
+    pub fn dial(
+        &self,
+        url: &str,
+        pinned_server_key: Option<PublicKey>,
+        auth: impl BlockingAuth + Send + 'static,
+        connect_timeout: Duration,
+    ) -> Result<DialedLink, TransportError> {
+        let url = parse_ws_url(url)?;
+        let ws = WsStream::connect_tcp(&url, connect_timeout, self.handshake_timeout)?;
+        let (reader, sink) = split(ws);
+        let dial = Dial {
+            pinned_server_key,
+            auth: Box::new(auth),
+        };
+        let feeder = self.inbox.accept_dialed(Box::new(sink), dial)?;
+        Ok(DialedLink::new(reader, feeder))
     }
 
     /// Return a cloneable [`HubHandle`] for broadcasting events from other threads.
@@ -322,7 +421,14 @@ mod tests {
             rx,
         };
         let id = ConnectionId::next();
-        let hs = HubSession::new(id, Box::new(NullSink), done, &limits, clock.now());
+        let hs = HubSession::new(
+            id,
+            pv_link_core::ids::Role::Acceptor,
+            Box::new(NullSink),
+            done,
+            &limits,
+            clock.now(),
+        );
         (id, hs)
     }
 

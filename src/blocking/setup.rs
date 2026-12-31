@@ -193,7 +193,7 @@ fn receive_setup_step(
     }
 }
 
-fn finish_setup_step(
+pub(super) fn finish_setup_step(
     step: Result<(), SetupError>,
     auth: &mut dyn BlockingAuth,
 ) -> Result<(), TransportError> {

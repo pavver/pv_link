@@ -1,12 +1,15 @@
 //! Hub configuration, synchronous auth hook, and step-driven `ServerSetup` state machine.
 
-use super::pushed::{FramePop, FrameSink, HubInboxState, send_sink_message};
+use super::pushed::{Dial, FramePop, FrameSink, HubInboxState, send_sink_message};
+use super::setup::{BlockingAuth, finish_setup_step};
 use crate::auth::{AcceptAll, AuthDecision, NoAuth};
 use crate::connection::setup::{finish_server_step, validate_protocol};
 use crate::connection::{ConnectionId, ConnectionLimits};
 use crate::crypto::{Keypair, PublicKey};
 use crate::error::TransportError;
-use pv_link_core::setup::{Established, ServerNext, ServerSetup};
+use pv_link_core::ids::Role;
+use pv_link_core::link::LinkMessage;
+use pv_link_core::setup::{ClientNext, ClientSetup, Established, ServerNext, ServerSetup};
 use std::time::{Duration, Instant};
 
 /// Which authentication message the client sent during blocking server setup.
@@ -133,38 +136,74 @@ pub(super) enum HandshakeProgress {
     Failed(TransportError),
 }
 
-/// One in-flight `ServerSetup` driven non-blockingly by the hub loop.
+/// The setup an [`ActiveHandshake`] drives: answering a peer that connected to us, or leading
+/// one we dialed with [`Hub::dial`](super::Hub::dial).
+enum Setup<'k> {
+    Accepted {
+        setup: ServerSetup<'k>,
+        peer: Option<PublicKey>,
+    },
+    Dialed {
+        setup: ClientSetup<'k>,
+        auth: Box<dyn BlockingAuth + Send>,
+    },
+}
+
+/// One in-flight setup driven non-blockingly by the hub loop.
 pub(super) struct ActiveHandshake<'k> {
     pub(super) id: ConnectionId,
     pub(super) sink: Box<dyn FrameSink>,
-    setup: ServerSetup<'k>,
-    peer: Option<PublicKey>,
+    setup: Setup<'k>,
     pub(super) deadline: Instant,
 }
 
 impl<'k> ActiveHandshake<'k> {
+    /// Start the setup of connection `id`: as the dialer when `dial` is given, else as acceptor.
     pub(super) fn new(
         id: ConnectionId,
         sink: Box<dyn FrameSink>,
+        dial: Option<Dial>,
         config: &'k HubConfig,
         deadline: Instant,
     ) -> Self {
-        let setup = ServerSetup::new(
-            &config.protocol_name,
-            &config.protocol_version,
-            &config.server_key,
-            config.limits.to_limits(),
-        );
+        let setup = match dial {
+            None => Setup::Accepted {
+                setup: ServerSetup::new(
+                    &config.protocol_name,
+                    &config.protocol_version,
+                    &config.server_key,
+                    config.limits.to_limits(),
+                ),
+                peer: None,
+            },
+            Some(dial) => Setup::Dialed {
+                setup: ClientSetup::new(
+                    &config.protocol_name,
+                    &config.protocol_version,
+                    &config.server_key,
+                    dial.pinned_server_key,
+                    config.limits.to_limits(),
+                ),
+                auth: dial.auth,
+            },
+        };
         Self {
             id,
             sink,
             setup,
-            peer: None,
             deadline,
         }
     }
 
-    /// Drive `ServerSetup` until it finishes, fails, or needs a frame not yet queued.
+    /// Our side of the connection: acceptor of a peer that connected, dialer of one we dialed.
+    pub(super) fn role(&self) -> Role {
+        match self.setup {
+            Setup::Accepted { .. } => Role::Acceptor,
+            Setup::Dialed { .. } => Role::Dialer,
+        }
+    }
+
+    /// Drive the setup until it finishes, fails, or needs a frame not yet queued.
     pub(super) fn advance(
         &mut self,
         inbox: &HubInboxState,
@@ -172,57 +211,107 @@ impl<'k> ActiveHandshake<'k> {
         now: Instant,
     ) -> HandshakeProgress {
         loop {
-            match self.step_once(inbox, auth, now) {
-                Ok(Some(progress)) => return progress,
-                Ok(None) => {}
-                Err(err) => return HandshakeProgress::Failed(err),
+            if let Some(progress) = self.step(inbox, auth, now) {
+                return progress;
             }
         }
     }
 
-    fn step_once(
+    /// One step of the setup: `None` to take the next one at once.
+    fn step(
         &mut self,
         inbox: &HubInboxState,
         auth: &mut dyn BlockingAcceptAuth,
         now: Instant,
-    ) -> Result<Option<HandshakeProgress>, TransportError> {
-        let step = match self.setup.next_step() {
-            Ok(ServerNext::Send(msg)) => {
-                send_sink_message(&*self.sink, msg)?;
-                return Ok(None);
-            }
-            Ok(ServerNext::Receive) => return self.receive_step(inbox, now),
-            Ok(ServerNext::Hello { peer_key, payload }) => {
-                self.peer = Some(peer_key);
-                self.setup
-                    .decide(auth.authenticate(&peer_key, AuthStep::Hello, &payload))
-            }
-            Ok(ServerNext::Credentials { peer_key, payload }) => self
-                .setup
-                .decide(auth.authenticate(&peer_key, AuthStep::Credentials, &payload)),
-            Ok(ServerNext::Done(done)) => return Ok(Some(HandshakeProgress::Done(done))),
-            Err(error) => Err(error),
+    ) -> Option<HandshakeProgress> {
+        let step = match &mut self.setup {
+            Setup::Accepted { setup, peer } => accepted_step(setup, peer, &*self.sink, auth),
+            Setup::Dialed { setup, auth } => dialed_step(setup, &mut **auth, &*self.sink),
         };
-        finish_server_step(step, self.peer).map(|()| None)
+        match step {
+            Ok(Step::Again) => None,
+            Ok(Step::Done(done)) => Some(HandshakeProgress::Done(done)),
+            Ok(Step::Receive) => match self.receive(inbox, now) {
+                Ok(true) => None,
+                Ok(false) => Some(HandshakeProgress::Waiting),
+                Err(err) => Some(HandshakeProgress::Failed(err)),
+            },
+            Err(err) => Some(HandshakeProgress::Failed(err)),
+        }
     }
 
-    fn receive_step(
-        &mut self,
-        inbox: &HubInboxState,
-        now: Instant,
-    ) -> Result<Option<HandshakeProgress>, TransportError> {
+    /// Hand the next queued frame to the setup: `Ok(false)` when none has arrived yet.
+    fn receive(&mut self, inbox: &HubInboxState, now: Instant) -> Result<bool, TransportError> {
         match inbox.pop_frame(self.id) {
-            FramePop::Frame(msg) => {
-                finish_server_step(self.setup.on_message(msg), self.peer)?;
-                Ok(None)
-            }
+            FramePop::Frame(msg) => self.on_message(msg).map(|()| true),
             FramePop::Disconnected => Err(TransportError::ConnectionLost),
             FramePop::Empty if now >= self.deadline => Err(TransportError::HandshakeFailed(
                 "handshake timed out".into(),
             )),
-            FramePop::Empty => Ok(Some(HandshakeProgress::Waiting)),
+            FramePop::Empty => Ok(false),
         }
     }
+
+    fn on_message(&mut self, msg: LinkMessage) -> Result<(), TransportError> {
+        match &mut self.setup {
+            Setup::Accepted { setup, peer } => finish_server_step(setup.on_message(msg), *peer),
+            Setup::Dialed { setup, auth } => finish_setup_step(setup.on_message(msg), &mut **auth),
+        }
+    }
+}
+
+/// What one setup step asks of [`ActiveHandshake::advance`].
+enum Step {
+    Again,
+    Receive,
+    Done(Established),
+}
+
+fn accepted_step(
+    setup: &mut ServerSetup<'_>,
+    peer: &mut Option<PublicKey>,
+    sink: &dyn FrameSink,
+    auth: &mut dyn BlockingAcceptAuth,
+) -> Result<Step, TransportError> {
+    let step = match setup.next_step() {
+        Ok(ServerNext::Send(msg)) => {
+            send_sink_message(sink, msg)?;
+            return Ok(Step::Again);
+        }
+        Ok(ServerNext::Receive) => return Ok(Step::Receive),
+        Ok(ServerNext::Hello { peer_key, payload }) => {
+            *peer = Some(peer_key);
+            setup.decide(auth.authenticate(&peer_key, AuthStep::Hello, &payload))
+        }
+        Ok(ServerNext::Credentials { peer_key, payload }) => {
+            setup.decide(auth.authenticate(&peer_key, AuthStep::Credentials, &payload))
+        }
+        Ok(ServerNext::Done(done)) => return Ok(Step::Done(done)),
+        Err(error) => Err(error),
+    };
+    finish_server_step(step, *peer).map(|()| Step::Again)
+}
+
+fn dialed_step(
+    setup: &mut ClientSetup<'_>,
+    auth: &mut dyn BlockingAuth,
+    sink: &dyn FrameSink,
+) -> Result<Step, TransportError> {
+    let step = match setup.next_step() {
+        Ok(ClientNext::Send(msg)) => {
+            send_sink_message(sink, msg)?;
+            return Ok(Step::Again);
+        }
+        Ok(ClientNext::Receive) => return Ok(Step::Receive),
+        Ok(ClientNext::Hello) => setup.hello(&auth.hello()),
+        Ok(ClientNext::Credentials) => setup.credentials(auth.credentials().as_deref()),
+        Ok(ClientNext::Done(done)) => {
+            auth.on_accepted(&done.payload);
+            return Ok(Step::Done(done));
+        }
+        Err(error) => Err(error),
+    };
+    finish_setup_step(step, auth).map(|()| Step::Again)
 }
 
 #[cfg(test)]
@@ -316,6 +405,7 @@ mod tests {
         let mut server = ActiveHandshake::new(
             waiting.id,
             waiting.sink,
+            None,
             &cfg,
             Instant::now() + Duration::from_secs(5),
         );
@@ -365,7 +455,7 @@ mod tests {
         inbox.drain_accepted(&mut accepted);
         let w = accepted.pop_front().expect("silent");
         let past = Instant::now() - Duration::from_millis(1);
-        let mut silent = ActiveHandshake::new(w.id, w.sink, &cfg, past);
+        let mut silent = ActiveHandshake::new(w.id, w.sink, None, &cfg, past);
         assert!(matches!(
             silent.advance(&inbox, &mut NoAuth, Instant::now()),
             HandshakeProgress::Failed(TransportError::HandshakeFailed(_))

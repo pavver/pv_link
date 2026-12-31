@@ -19,7 +19,7 @@ WebSocket (tokio-tungstenite / gloo-net)
 |---|---|
 | Native (tokio): client and server | works; the client builds for `aarch64-linux-android` (CI) |
 | Browser (wasm, `gloo-net`): client | works |
-| Blocking (`std::net` client / single-thread `Hub` server, feature `blocking`) | works: tested on the host against tokio server and client, checked for `xtensa-esp32s3-espidf` |
+| Blocking (`std::net` client / single-thread `Hub` server that can also dial one, feature `blocking`) | works: tested on the host against tokio server and client, checked for `xtensa-esp32s3-espidf` |
 
 ## Features
 

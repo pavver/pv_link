@@ -154,14 +154,28 @@ impl<S: Read + Write> WsStream<S> {
         })
     }
 
+    /// Take the upgraded stream apart: the stream and the bytes read past the upgrade.
+    pub(crate) fn into_parts(self) -> (S, Vec<u8>) {
+        (self.stream, self.buf)
+    }
+
+    /// Rebuild an upgraded stream from [`into_parts`](Self::into_parts) (or a clone of its stream).
+    pub(crate) fn from_parts(stream: S, buf: Vec<u8>) -> Self {
+        Self {
+            stream,
+            buf,
+            frag: None,
+        }
+    }
+
+    pub(crate) fn get_ref(&self) -> &S {
+        &self.stream
+    }
+
     /// Construct a stream directly in framed mode (for unit tests without HTTP upgrade).
     #[cfg(test)]
     fn from_raw(stream: S) -> Self {
-        Self {
-            stream,
-            buf: Vec::new(),
-            frag: None,
-        }
+        Self::from_parts(stream, Vec::new())
     }
 
     pub(crate) fn send_message(&mut self, msg: &LinkMessage) -> Result<(), TransportError> {
@@ -171,18 +185,27 @@ impl<S: Read + Write> WsStream<S> {
         }
     }
 
-    fn send_close(&mut self) -> Result<(), TransportError> {
+    pub(crate) fn send_binary(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
+        self.send_frame(OP_BINARY, bytes)
+    }
+
+    pub(crate) fn send_text(&mut self, text: &str) -> Result<(), TransportError> {
+        self.send_frame(OP_TEXT, text.as_bytes())
+    }
+
+    pub(crate) fn send_close(&mut self) -> Result<(), TransportError> {
         self.send_frame(OP_CLOSE, &[])
     }
 
     pub(crate) fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), TransportError> {
         let mask: [u8; 4] = random_bytes()?;
-        let header = encode_client_header(opcode, payload.len(), mask);
-        let mut masked = payload.to_vec();
-        apply_mask(&mut masked, mask);
+        // One write per frame: a stream shared by two writers (see `dial`) keeps frames whole.
+        let mut frame = encode_client_header(opcode, payload.len(), mask);
+        let start = frame.len();
+        frame.extend_from_slice(payload);
+        apply_mask(&mut frame[start..], mask);
         self.stream
-            .write_all(&header)
-            .and_then(|()| self.stream.write_all(&masked))
+            .write_all(&frame)
             .and_then(|()| self.stream.flush())
             .map_err(|_| TransportError::ConnectionLost)
     }
