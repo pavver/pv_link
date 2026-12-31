@@ -84,6 +84,10 @@ pub use client::{
 pub use connection::ResponseStream;
 #[cfg(any(feature = "ws", all(feature = "blocking", not(target_arch = "wasm32"))))]
 pub use connection::{CloseInfo, ConnectionId, ConnectionLimits, Incoming};
+/// The `Stream` an upload body (`request_with_body`) is given as, with `stream::iter` to make
+/// one from a list: callers need no `futures` crate of their own.
+#[cfg(feature = "ws")]
+pub use futures_util::stream;
 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub use server::{ConnectionHandle, IncomingReceiver, ServerConfig, ServerConnection, accept};

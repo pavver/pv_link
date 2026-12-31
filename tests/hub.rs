@@ -664,7 +664,7 @@ async fn a_handler_takes_a_peer_upload_body_and_answers_at_its_end() -> TestResu
     let server = start_hub_ws_server(hub, key.public).await?;
     let client = connect_tokio_client(server.addr, server.key, "dev-upload")?;
 
-    let body = futures_util::stream::iter((0..40).map(|i| vec![i as u8; 1000]));
+    let body = pv_link::stream::iter((0..40).map(|i| vec![i as u8; 1000]));
     let answer = tokio::time::timeout(
         GUARD,
         client.request_with_body(b"upload".to_vec(), Priority::Normal, body),
